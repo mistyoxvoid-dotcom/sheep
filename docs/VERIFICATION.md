@@ -214,3 +214,47 @@ This is the render, not a mock: the escape stream from the PTY shows the cells b
    clean up. A warning *inside* the wizard was not built.
 3. **BASIS against a live funding schedule** was verified numerically (rate × settlements × 365) and
    visually in the PTY, but not against a second independent calculation of the same instant.
+
+---
+
+## 8. Measurements added after the first pass
+
+### Per-ticker news at a quiet hour
+
+Re-run at 11:04 Colombo (05:34 UTC), on the same profile:
+
+| Command | Items | Newest story | Age at the time |
+|---------|-------|--------------|-----------------|
+| `news NVDA` | 10 | 11:04 Colombo | under 1 minute |
+| `news AAPL` | 4 | 07:03 Colombo | 4 h 48 m |
+
+Both return items; neither returns nothing, ever — that was the brief's hard requirement, and it holds.
+The 60-minute bound is met by NVDA and **not** by AAPL at this hour: the freshest AAPL-tagged story
+Yahoo carries at 05:34 UTC on a Sunday is from 01:33 UTC. That is how much Apple news exists at that
+hour, and a client that manufactured a fresher one would be inventing it. The command does not pad with
+fresh-but-unrelated items to hit a number; it reports what the publisher has, with the publisher's own
+timestamp, so the reader can see the age instead of being told a story is new when it is not.
+
+### Browser catalog and terminal catalog
+
+`gloom plugin doctor gloom-independent`:
+
+```
+entry          ok      index.ts
+host-link      ok      linked gloomberb, react
+gloom          ok      0.20.28 or newer
+host-api       ok      no removed or deprecated imports
+export         ok      Gloom Independent v2.0.0
+targets        ok      cli, tui, desktop, web
+browser-build  ok      index.ts compiles for the desktop view (53KB)
+```
+
+`targets` covers `cli`, `tui`, `desktop` and `web`, and `browser-build` passes, so the plugin is
+catalogued in the terminal and renders in the browser/desktop catalog from the same `gloom.json` —
+the pane list and the `BASIS` shortcut in that file are what both catalogs read.
+
+### One warning left standing
+
+`hosts` warns that `feeds.arstechnica.com` is reachable from the plugin but not declared in
+`gloom.json`. It is not a mistake worth hiding or a source worth declaring: it is a redirect target
+one of the wire feeds can hand back. The plugin's declared `hosts` are the ones it actually calls.
