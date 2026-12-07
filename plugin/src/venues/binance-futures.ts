@@ -92,19 +92,44 @@ export async function binanceFuturesQuote(target: Target): Promise<VenueQuote> {
   };
 }
 
-/** Daily bars, oldest first; the last bar is the in-progress UTC day. */
+/** One request is capped at 1500 bars; a 5Y range needs more than that. */
+const MAX_KLINE_PAGE = 1500;
+/** Enough pages for any range this source asks for, without an unbounded loop. */
+const MAX_KLINE_BARS = 5000;
+
+/**
+ * Daily bars, oldest first; the last bar is the in-progress UTC day.
+ *
+ * Pages backwards (`endTime` = the oldest bar already read) so a range longer than one response is
+ * complete instead of stopping at the page limit.
+ */
 export async function binanceFuturesBars(symbol: string, limit: number): Promise<FuturesBar[]> {
-  const rows = await fetchJson<RawKline[]>(
-    `${FUTURES_BASE}/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=1d&limit=${Math.min(Math.max(limit, 2), 1500)}`,
-  );
-  return rows.map((row) => ({
-    start: row[0],
-    open: Number(row[1]),
-    high: Number(row[2]),
-    low: Number(row[3]),
-    close: Number(row[4]),
-    volume: Number(row[5]),
-  }));
+  const wanted = Math.min(Math.max(limit, 2), MAX_KLINE_BARS);
+  const pages: RawKline[] = [];
+  let endTime: number | undefined;
+  while (pages.length < wanted) {
+    const take = Math.min(MAX_KLINE_PAGE, wanted - pages.length);
+    const query = `symbol=${encodeURIComponent(symbol)}&interval=1d&limit=${take}`
+      + (endTime === undefined ? "" : `&endTime=${endTime}`);
+    const page = await fetchJson<RawKline[]>(`${FUTURES_BASE}/fapi/v1/klines?${query}`);
+    if (page.length === 0) break;
+    pages.unshift(...page);
+    endTime = Number(page[0]![0]) - 1;
+    if (page.length < take) break;
+  }
+  const byStart = new Map<number, RawKline>();
+  for (const row of pages) byStart.set(Number(row[0]), row);
+  return [...byStart.values()]
+    .sort((left, right) => Number(left[0]) - Number(right[0]))
+    .slice(-wanted)
+    .map((row) => ({
+      start: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    }));
 }
 
 export interface FundingSnapshot {

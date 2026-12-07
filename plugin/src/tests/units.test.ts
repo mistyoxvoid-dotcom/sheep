@@ -5,6 +5,7 @@ import { annualizedPercent, dailyPercent } from "../funding.ts";
 import { parseFeed } from "../news.ts";
 import { daysForRange } from "../provider.ts";
 import { targetOf, VENUE_NAMES } from "../symbols.ts";
+import { yahooRangeFor } from "../venues/yahoo.ts";
 
 describe("braille chart", () => {
   test("draws one line per requested row", () => {
@@ -113,8 +114,35 @@ describe("range to bars", () => {
     expect(daysForRange("MAX" as never)).toBe(1000);
   });
 
+  test("ALL asks for the whole history, not a month", () => {
+    expect(daysForRange("ALL" as never)).toBeGreaterThan(1826);
+    expect(yahooRangeFor(daysForRange("ALL" as never))).toBe("max");
+  });
+
   test("an unknown range falls back to a month", () => {
     expect(daysForRange("nonsense" as never)).toBe(31);
+  });
+});
+
+describe("Yahoo chart range", () => {
+  test("a long range asks for the range itself, not one year of bars", () => {
+    expect(yahooRangeFor(2)).toBe("5d");
+    expect(yahooRangeFor(7)).toBe("5d");
+    expect(yahooRangeFor(31)).toBe("1mo");
+    expect(yahooRangeFor(92)).toBe("3mo");
+    expect(yahooRangeFor(183)).toBe("6mo");
+    expect(yahooRangeFor(365)).toBe("1y");
+    expect(yahooRangeFor(730)).toBe("2y");
+    expect(yahooRangeFor(1826)).toBe("5y");
+  });
+
+  test("the 5Y range maps to a range that covers it", () => {
+    expect(daysForRange("5Y" as never)).toBe(1826);
+    expect(yahooRangeFor(daysForRange("5Y" as never))).toBe("5y");
+  });
+
+  test("anything longer asks for the full history", () => {
+    expect(yahooRangeFor(3000)).toBe("max");
   });
 });
 

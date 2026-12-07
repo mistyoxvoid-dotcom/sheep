@@ -118,18 +118,24 @@ export async function hyperliquidHourlyBars(coin: string, hours: number): Promis
     .sort((left, right) => left.start - right.start);
 }
 
-/** Daily bars, built from hourly candles so the venue's own hour boundaries are kept. */
+/**
+ * Daily bars, read as the venue's own daily candles.
+ *
+ * Building them from hourly candles capped a 1Y or 5Y chart at the 5000-candle snapshot limit: that is
+ * about 208 days of hourly bars, so every long range drew the same six months. The daily interval asks
+ * for one candle per day instead, which fits years of history in a single snapshot.
+ */
 export async function hyperliquidDailyBars(coin: string, days: number): Promise<Array<{ start: number; close: number }>> {
-  const bars = await hyperliquidHourlyBars(coin, days * 24 + 2);
-  const byDay = new Map<number, number>();
-  for (const bar of bars) {
-    const day = Math.floor(bar.start / 86_400_000);
-    const kept = byDay.get(day);
-    if (kept === undefined || bar.close !== 0) byDay.set(day, bar.close);
-  }
-  return [...byDay.entries()]
-    .sort((left, right) => left[0] - right[0])
-    .map(([day, close]) => ({ start: day * 86_400_000, close }));
+  const endTime = Date.now();
+  const startTime = endTime - days * 86_400_000;
+  const rows = await postJson<HlCandle[]>(HL_INFO, {
+    type: "candleSnapshot",
+    req: { coin, interval: "1d", startTime, endTime },
+  });
+  return rows
+    .map((row) => ({ start: row.t, close: Number(row.c) }))
+    .filter((row) => Number.isFinite(row.close) && row.close > 0)
+    .sort((left, right) => left.start - right.start);
 }
 
 function pickPositive(...values: Array<number | null>): number | null {

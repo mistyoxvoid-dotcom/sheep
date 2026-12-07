@@ -51,14 +51,29 @@ export interface ExtendedSession {
   session: "pre" | "post";
 }
 
-async function readChart(symbol: string, range: string, interval: string, includePrePost: boolean): Promise<ChartResult> {
-  const url = `${CHART}/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=${includePrePost}&events=div%2Csplits`;
+/** Reads one chart URL, or throws the venue's own description of what it refused. */
+async function readChartUrl(url: string): Promise<ChartResult> {
   const payload = await fetchJson<ChartResponse>(url, { timeoutMs: 9000, retries: 2 });
   const result = payload.chart.result?.[0];
   if (!result || !result.meta) {
-    throw new Error(payload.chart.error?.description ?? `Yahoo returned no chart for ${symbol}`);
+    throw new Error(payload.chart.error?.description ?? `Yahoo returned no chart for this symbol`);
   }
   return result;
+}
+
+async function readChart(symbol: string, range: string, interval: string, includePrePost: boolean): Promise<ChartResult> {
+  return readChartUrl(`${CHART}/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=${includePrePost}&events=div%2Csplits`);
+}
+
+/**
+ * A chart read by an explicit window instead of a named range.
+ *
+ * Yahoo's `max` range answers monthly, so a whole-history request asks by dates instead: period1=0 to
+ * now returns every daily bar the venue keeps (SPY from 1993 rather than 408 monthly points).
+ */
+async function readChartFromFirstBar(symbol: string, interval: string, includePrePost: boolean): Promise<ChartResult> {
+  const now = Math.floor(Date.now() / 1000);
+  return readChartUrl(`${CHART}/${encodeURIComponent(symbol)}?period1=0&period2=${now}&interval=${interval}&includePrePost=${includePrePost}&events=div%2Csplits`);
 }
 
 /**
@@ -211,10 +226,32 @@ export interface YahooBar {
   volume: number | null;
 }
 
+/**
+ * The chart range that covers `days` of history.
+ *
+ * A 5Y chart that asks Yahoo for `1y` draws one year of bars under a five-year axis, so every range
+ * gets its own request: `2y` and `5y` are real ranges Yahoo serves, and anything longer asks for the
+ * venue's full history rather than silently truncating at a year.
+ */
+export function yahooRangeFor(days: number): string {
+  // A week is the five sessions `5d` holds; `1mo` gave a 1W chart a month of bars.
+  if (days <= 7) return "5d";
+  if (days <= 31) return "1mo";
+  if (days <= 92) return "3mo";
+  if (days <= 183) return "6mo";
+  if (days <= 365) return "1y";
+  if (days <= 730) return "2y";
+  if (days <= 1826) return "5y";
+  return "max";
+}
+
 /** Daily bars for a listing, oldest first. */
 export async function yahooDailyBars(symbol: string, days: number): Promise<YahooBar[]> {
-  const range = days <= 5 ? "5d" : days <= 30 ? "1mo" : days <= 90 ? "3mo" : days <= 180 ? "6mo" : "1y";
-  const chart = await readChart(symbol, range, "1d", false);
+  const range = yahooRangeFor(days);
+  // `max` is the one named range that comes back coarser than daily, so the full history is read by dates.
+  const chart = range === "max"
+    ? await readChartFromFirstBar(symbol, "1d", false)
+    : await readChart(symbol, range, "1d", false);
   return barsOf(chart);
 }
 

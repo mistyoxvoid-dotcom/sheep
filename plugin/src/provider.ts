@@ -72,9 +72,17 @@ async function readBars(target: Target, days: number): Promise<Array<{ start: nu
   }
 }
 
+/**
+ * A range with no end: every bar the source keeps. Venues clamp it to the history they have, so this only
+ * has to be longer than any of them (Yahoo's SPY history starts in 1993).
+ */
+export const ALL_HISTORY_DAYS = 20_000;
+
 /** How many daily bars a chart range asks for. */
 export function daysForRange(range: TimeRange): number {
   const text = String(range).toLowerCase();
+  // ALL is the whole history, not a window: read as an unknown range it fell back to a month.
+  if (text.startsWith("all")) return ALL_HISTORY_DAYS;
   if (text.startsWith("1d") || text === "d" || text === "day") return 2;
   if (text.startsWith("5d") || text.startsWith("1w")) return 7;
   if (text.startsWith("1m") || text.startsWith("mo")) return 31;
@@ -182,6 +190,9 @@ export function createIndependentProvider(): AssetDataProvider {
 
     async getPriceHistory(ticker: string, exchange: string, range: TimeRange): Promise<PricePoint[]> {
       const target = targetOf(ticker, exchange);
+      if (process.env.SHEEP_DEBUG) {
+        console.error(`[sheep] getPriceHistory(${JSON.stringify(ticker)}, ${JSON.stringify(exchange)}, ${JSON.stringify(range)})`);
+      }
       if (!target) return [];
       const days = daysForRange(range);
       const key = `${cacheKey(target)}:${days}`;

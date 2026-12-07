@@ -92,19 +92,46 @@ export interface SpotBar {
 
 type RawKline = [number, string, string, string, string, string, number, string, number, string, string, string];
 
-/** Daily bars, oldest first; the last bar is the in-progress UTC day. */
+/** One request is capped at 1000 bars, which is under three years of daily candles. */
+const MAX_KLINE_PAGE = 1000;
+/** Enough pages for any range this source asks for, without an unbounded loop. */
+const MAX_KLINE_BARS = 5000;
+
+/**
+ * Daily bars, oldest first; the last bar is the in-progress UTC day.
+ *
+ * A 5Y chart asks for more bars than one Binance response carries, so the request walks backwards
+ * (`endTime` = the oldest bar already read) until it has the range or the venue runs out. Without this
+ * a five-year chart stopped at the 1000-bar page limit.
+ */
 export async function binanceSpotBars(symbol: string, limit: number): Promise<SpotBar[]> {
-  const rows = await fetchJson<RawKline[]>(
-    `${SPOT_BASE}/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=1d&limit=${Math.min(Math.max(limit, 2), 1000)}`,
-  );
-  return rows.map((row) => ({
-    start: row[0],
-    open: Number(row[1]),
-    high: Number(row[2]),
-    low: Number(row[3]),
-    close: Number(row[4]),
-    volume: Number(row[5]),
-  }));
+  const wanted = Math.min(Math.max(limit, 2), MAX_KLINE_BARS);
+  const pages: RawKline[] = [];
+  let endTime: number | undefined;
+  while (pages.length < wanted) {
+    const take = Math.min(MAX_KLINE_PAGE, wanted - pages.length);
+    const query = `symbol=${encodeURIComponent(symbol)}&interval=1d&limit=${take}`
+      + (endTime === undefined ? "" : `&endTime=${endTime}`);
+    const page = await fetchJson<RawKline[]>(`${SPOT_BASE}/api/v3/klines?${query}`);
+    if (page.length === 0) break;
+    pages.unshift(...page);
+    endTime = Number(page[0]![0]) - 1;
+    if (page.length < take) break;
+  }
+  // A bar can appear in two pages when the clock moves during the walk; keep the newest copy of each open time.
+  const byStart = new Map<number, RawKline>();
+  for (const row of pages) byStart.set(Number(row[0]), row);
+  return [...byStart.values()]
+    .sort((left, right) => Number(left[0]) - Number(right[0]))
+    .slice(-wanted)
+    .map((row) => ({
+      start: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    }));
 }
 
 /** The settled daily close before the current UTC day, which is a true daily baseline. */

@@ -13,7 +13,8 @@
     "feeds.finance.yahoo.com",
     "feeds.content.dowjones.io",
     "www.coindesk.com",
-    "cointelegraph.com"
+    "cointelegraph.com",
+    "feeds.arstechnica.com"
   ],
   "linkHosts": ["www.coindesk.com", "www.marketwatch.com", "cointelegraph.com"],
   "contributes": {
