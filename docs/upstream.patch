@@ -598,6 +598,54 @@ index 0000000..7751bfb
 +  if (sourceId === lock) return true;
 +  return internalIds.has(sourceId);
 +}
+diff --git a/src/data/config/store/index.test.ts b/src/data/config/store/index.test.ts
+index c1ad079..f8f165e 100644
+--- a/src/data/config/store/index.test.ts
++++ b/src/data/config/store/index.test.ts
+@@ -216,6 +216,15 @@ test("fresh installs skip plugin restoration across config reloads", async () =>
+   expect(reloaded.seededPlugins).toEqual(EXTRACTED_PLUGINS.map((plugin) => plugin.id));
+ });
+ 
++test("a fresh install is on the independent lock before it has ever been saved", async () => {
++  const dataDir = await createTempConfigDir();
++  // No config.json yet: this is the config the very first command runs on. It has to be locked already,
++  // or that one command answers from the cloud this fork exists to avoid and only the next one is safe.
++  const first = await loadConfig(dataDir);
++  expect(first.marketDataSource).toBe("gloom-independent");
++  expect(first.disabledSources).toContain("gloomberb-cloud");
++});
++
+ test("existing users retain pending and completed plugin migrations", async () => {
+   const dataDir = await createTempConfigDir();
+   await writeConfigJson(dataDir, createSavedConfig());
+diff --git a/src/data/config/store/node.ts b/src/data/config/store/node.ts
+index 5bc075d..b446f04 100644
+--- a/src/data/config/store/node.ts
++++ b/src/data/config/store/node.ts
+@@ -8,6 +8,7 @@ import { createDefaultConfig } from "../../../types/config";
+ import { debugLog } from "../../../utils/debug-log";
+ import { findAbsorbedCheckout, isDirectoryOrLink, isPluginDirectory } from "../../../plugins/loader";
+ import { EXTRACTED_PLUGINS } from "../../../plugins/extracted-plugins";
++import { applyIndependentBaseline } from "../../../config/independent-baseline";
+ import { makePrivateDir, writePrivateFile } from "../../../utils/private-files";
+ import { renameIntoPlace } from "../../../utils/replace-file";
+ import { tightenProfilePermissions } from "../../profile-permissions";
+@@ -105,8 +106,14 @@ async function loadConfigState(dataDir: string): Promise<{ config: AppConfig; ne
+   } catch {
+     // Fresh installs have no former built-in plugins to restore. Record the
+     // current baseline so onboarding never waits for plugin network installs.
++    // The lock goes on the very first config, not the second read of it: a profile that only gained it
++    // when it was saved would answer its first command from the cloud this source exists to avoid.
++    const seeded = applyIndependentBaseline({
++      ...createDefaultConfig(dataDir),
++      seededPlugins: EXTRACTED_PLUGINS.map((plugin) => plugin.id),
++    }).config;
+     return {
+-      config: markChangesHeld(configFileFor(dataDir), { ...createDefaultConfig(dataDir), seededPlugins: EXTRACTED_PLUGINS.map((plugin) => plugin.id) }),
++      config: markChangesHeld(configFileFor(dataDir), seeded),
+       needsSave: true,
+     };
+   }
 diff --git a/src/data/config/store/normalize.ts b/src/data/config/store/normalize.ts
 index 960a7a5..8caf387 100644
 --- a/src/data/config/store/normalize.ts

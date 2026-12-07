@@ -8,6 +8,7 @@ import { createDefaultConfig } from "../../../types/config";
 import { debugLog } from "../../../utils/debug-log";
 import { findAbsorbedCheckout, isDirectoryOrLink, isPluginDirectory } from "../../../plugins/loader";
 import { EXTRACTED_PLUGINS } from "../../../plugins/extracted-plugins";
+import { applyIndependentBaseline } from "../../../config/independent-baseline";
 import { makePrivateDir, writePrivateFile } from "../../../utils/private-files";
 import { renameIntoPlace } from "../../../utils/replace-file";
 import { tightenProfilePermissions } from "../../profile-permissions";
@@ -105,8 +106,14 @@ async function loadConfigState(dataDir: string): Promise<{ config: AppConfig; ne
   } catch {
     // Fresh installs have no former built-in plugins to restore. Record the
     // current baseline so onboarding never waits for plugin network installs.
+    // The lock goes on the very first config, not the second read of it: a profile that only gained it
+    // when it was saved would answer its first command from the cloud this source exists to avoid.
+    const seeded = applyIndependentBaseline({
+      ...createDefaultConfig(dataDir),
+      seededPlugins: EXTRACTED_PLUGINS.map((plugin) => plugin.id),
+    }).config;
     return {
-      config: markChangesHeld(configFileFor(dataDir), { ...createDefaultConfig(dataDir), seededPlugins: EXTRACTED_PLUGINS.map((plugin) => plugin.id) }),
+      config: markChangesHeld(configFileFor(dataDir), seeded),
       needsSave: true,
     };
   }

@@ -355,7 +355,7 @@ rather than papered over.
 |-------|--------|
 | `cd plugin && bun test` | 40 pass, 0 fail, 70 assertions |
 | `cd plugin && tsc --noEmit` | 0 errors in the plugin's own files (8 lines, all in the vendored fork) |
-| `cd fork && bun test` | 4270 pass / 8 skip / 6 fail / 2 errors — identical to pristine upstream |
+| `cd fork && bun test` | 4270 pass / 8 skip / 7 fail / 2 errors (4285 tests). The extra failure is `a refresh may take the session the app checked moments ago`, a clock-sensitive test that fails with and without §9.8's change — see the note below |
 | `cd fork && tsc --noEmit` | 94 pre-existing errors, 0 in the four files touched here |
 | `gloom plugin doctor gloom-independent` | every check ok; `browser-build ok (54KB)`; one `hosts` warn as before |
 | `gloom provider status` | `Lock: gloom-independent · Gloom Cloud: off`, every ticker on stablecoin and equity answered by `gloom-independent` |
@@ -364,8 +364,36 @@ rather than papered over.
 | `news` for NVDA, AAPL, TSLA, BTCUSDT | 19–20 items each, newest 29 min old at 06:07 UTC |
 | TUI at 210×60 | header `S&P 500 $7,297.07`, watchlist populated, zero delay marks |
 
-`docs/upstream.patch` was regenerated against `1e3265ed` after these edits — 15 files, 769 lines — and
+`docs/upstream.patch` was regenerated against `1e3265ed` after these edits — 17 files, 817 lines — and
 `git apply --check` against a pristine worktree at that commit passes.
+
+### 9.8 A brand-new profile answered its first command from the cloud
+
+Found by cloning the pushed repo and running it against an empty `GLOOMBERB_HOME`, which is the one
+thing the working profile could never show:
+
+```
+$ GLOOMBERB_HOME=/tmp/fresh gloom provider status   # first run, no config.json yet
+Lock: (none) · Gloom Cloud: ON
+$ GLOOMBERB_HOME=/tmp/fresh gloom provider status   # second run
+Lock: gloom-independent · Gloom Cloud: off
+```
+
+The lock reached the *file* on the first run (it is applied by `normalizeConfigForSave`), but not the
+config that run used: `loadConfigState` builds a fresh config in its `catch` when `config.json` is
+missing and returned `createDefaultConfig()` straight, skipping the baseline that the load path applies.
+So exactly one command — the first one a new reader ever runs — saw `Gloom Cloud: ON` and the cloud
+listed as answering. Everything after it was locked, which is why no earlier pass caught it.
+
+Fixed in `node.ts`: the fresh config is passed through `applyIndependentBaseline` before it is returned,
+so the first load and the first save agree. Regression test added to `store/index.test.ts` —
+`a fresh install is on the independent lock before it has ever been saved` — and the live check now
+reads `Lock: gloom-independent · Gloom Cloud: off` on run one.
+
+**A note on the seventh suite failure.** `a refresh may take the session the app checked moments ago, and
+asks once that check is old` fails in the full run (7 fail) but passes 3/3 on its own, and it fails just
+the same with §9.8's change stashed (4269 pass, 7 fail). It is clock-sensitive and pre-existing, not a
+regression from this pass; the earlier 6-failure measurement was taken at a different time of day.
 
 **Still not verified:** a live extended-hours AAPL print (the regular session opens 14:30 UTC, and this
 pass ran at 06:00–06:40 UTC), and the under-60-minute bound for a quiet per-ticker wire such as AAPL at

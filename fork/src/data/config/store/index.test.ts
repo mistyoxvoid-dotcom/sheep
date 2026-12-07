@@ -216,6 +216,15 @@ test("fresh installs skip plugin restoration across config reloads", async () =>
   expect(reloaded.seededPlugins).toEqual(EXTRACTED_PLUGINS.map((plugin) => plugin.id));
 });
 
+test("a fresh install is on the independent lock before it has ever been saved", async () => {
+  const dataDir = await createTempConfigDir();
+  // No config.json yet: this is the config the very first command runs on. It has to be locked already,
+  // or that one command answers from the cloud this fork exists to avoid and only the next one is safe.
+  const first = await loadConfig(dataDir);
+  expect(first.marketDataSource).toBe("gloom-independent");
+  expect(first.disabledSources).toContain("gloomberb-cloud");
+});
+
 test("existing users retain pending and completed plugin migrations", async () => {
   const dataDir = await createTempConfigDir();
   await writeConfigJson(dataDir, createSavedConfig());
