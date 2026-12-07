@@ -66,14 +66,11 @@ async function readChart(symbol: string, range: string, interval: string, includ
 }
 
 /**
- * A chart read by an explicit window instead of a named range.
- *
- * Yahoo's `max` range answers monthly, so a whole-history request asks by dates instead: period1=0 to
- * now returns every daily bar the venue keeps (SPY from 1993 rather than 408 monthly points).
+ * Every daily bar the venue keeps, read by dates: `range=max` answers monthly, which is coarser than daily.
  */
-async function readChartFromFirstBar(symbol: string, interval: string, includePrePost: boolean): Promise<ChartResult> {
+async function readDailyFromFirstBar(symbol: string): Promise<ChartResult> {
   const now = Math.floor(Date.now() / 1000);
-  return readChartUrl(`${CHART}/${encodeURIComponent(symbol)}?period1=0&period2=${now}&interval=${interval}&includePrePost=${includePrePost}&events=div%2Csplits`);
+  return readChartUrl(`${CHART}/${encodeURIComponent(symbol)}?period1=0&period2=${now}&interval=1d&includePrePost=false&events=div%2Csplits`);
 }
 
 /**
@@ -233,25 +230,20 @@ export interface YahooBar {
  * gets its own request: `2y` and `5y` are real ranges Yahoo serves, and anything longer asks for the
  * venue's full history rather than silently truncating at a year.
  */
-export function yahooRangeFor(days: number): string {
+const YAHOO_RANGES: ReadonlyArray<readonly [days: number, range: string]> = [
   // A week is the five sessions `5d` holds; `1mo` gave a 1W chart a month of bars.
-  if (days <= 7) return "5d";
-  if (days <= 31) return "1mo";
-  if (days <= 92) return "3mo";
-  if (days <= 183) return "6mo";
-  if (days <= 365) return "1y";
-  if (days <= 730) return "2y";
-  if (days <= 1826) return "5y";
-  return "max";
+  [7, "5d"], [31, "1mo"], [92, "3mo"], [183, "6mo"], [365, "1y"], [730, "2y"], [1826, "5y"],
+];
+
+export function yahooRangeFor(days: number): string {
+  return YAHOO_RANGES.find(([covers]) => days <= covers)?.[1] ?? "max";
 }
 
 /** Daily bars for a listing, oldest first. */
 export async function yahooDailyBars(symbol: string, days: number): Promise<YahooBar[]> {
   const range = yahooRangeFor(days);
   // `max` is the one named range that comes back coarser than daily, so the full history is read by dates.
-  const chart = range === "max"
-    ? await readChartFromFirstBar(symbol, "1d", false)
-    : await readChart(symbol, range, "1d", false);
+  const chart = range === "max" ? await readDailyFromFirstBar(symbol) : await readChart(symbol, range, "1d", false);
   return barsOf(chart);
 }
 

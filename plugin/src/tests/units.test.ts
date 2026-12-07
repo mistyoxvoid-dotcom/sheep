@@ -6,6 +6,7 @@ import { parseFeed } from "../news.ts";
 import { daysForRange } from "../provider.ts";
 import { targetOf, VENUE_NAMES } from "../symbols.ts";
 import { yahooRangeFor } from "../venues/yahoo.ts";
+import { pagedDailyKlines } from "../venues/binance-klines.ts";
 
 describe("braille chart", () => {
   test("draws one line per requested row", () => {
@@ -143,6 +144,49 @@ describe("Yahoo chart range", () => {
 
   test("anything longer asks for the full history", () => {
     expect(yahooRangeFor(3000)).toBe("max");
+  });
+});
+
+describe("Binance daily bars", () => {
+  const DAY = 86_400_000;
+  const FIRST = Date.UTC(2020, 0, 1);
+  const kline = (openTime: number) => [openTime, "1", "2", "0.5", "1.5", "10", 0, "0", 0, "0", "0", "0"] as const;
+
+  /** A venue holding `count` consecutive days, answering each page the way Binance does. */
+  async function readBars(count: number, requested: number, asked: string[] = []) {
+    const venue = Array.from({ length: count }, (_, index) => kline(FIRST + index * DAY));
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      asked.push(url.search);
+      const limit = Number(url.searchParams.get("limit"));
+      const endTime = url.searchParams.get("endTime");
+      const upto = endTime === null ? venue : venue.filter((row) => row[0] <= Number(endTime));
+      return { ok: true, status: 200, json: async () => upto.slice(-limit) } as unknown as Response;
+    }) as typeof fetch;
+    try {
+      return await pagedDailyKlines("https://venue.test/klines", "BTCUSDT", requested, 1000);
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  test("a range longer than one page walks backwards to complete it", async () => {
+    const asked: string[] = [];
+    const bars = await readBars(5000, 3000, asked);
+    expect(bars.length).toBe(3000);
+    expect(bars[0]!.start).toBe(FIRST + 2000 * DAY);
+    expect(bars.at(-1)!.start).toBe(FIRST + 4999 * DAY);
+    expect(asked.length).toBe(3);
+    expect(asked[0]).not.toContain("endTime");
+    expect(asked[1]).toContain("endTime");
+  });
+
+  test("a short page ends the walk instead of asking again", async () => {
+    const asked: string[] = [];
+    const bars = await readBars(700, 3000, asked);
+    expect(bars.length).toBe(700);
+    expect(asked.length).toBe(1);
   });
 });
 

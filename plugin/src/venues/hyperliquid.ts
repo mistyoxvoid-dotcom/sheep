@@ -104,13 +104,14 @@ export async function hyperliquidFunding(coin: string): Promise<HlFunding> {
   return { rate, intervalHours: 1, settlementsPerDay: 24, openInterest: num(ctx.openInterest) };
 }
 
-/** Hourly candles covering `hours` back from now, oldest first. */
-export async function hyperliquidHourlyBars(coin: string, hours: number): Promise<Array<{ start: number; close: number }>> {
+const DAY_MS = 86_400_000;
+
+/** Candles of one interval covering `span` back from now, oldest first. */
+async function hyperliquidCandles(coin: string, interval: "1h" | "1d", span: number): Promise<Array<{ start: number; close: number }>> {
   const endTime = Date.now();
-  const startTime = endTime - hours * 60 * 60 * 1000;
   const rows = await postJson<HlCandle[]>(HL_INFO, {
     type: "candleSnapshot",
-    req: { coin, interval: "1h", startTime, endTime },
+    req: { coin, interval, startTime: endTime - span, endTime },
   });
   return rows
     .map((row) => ({ start: row.t, close: Number(row.c) }))
@@ -119,23 +120,13 @@ export async function hyperliquidHourlyBars(coin: string, hours: number): Promis
 }
 
 /**
- * Daily bars, read as the venue's own daily candles.
+ * Daily bars, in the venue's own `1d` candles.
  *
- * Building them from hourly candles capped a 1Y or 5Y chart at the 5000-candle snapshot limit: that is
- * about 208 days of hourly bars, so every long range drew the same six months. The daily interval asks
- * for one candle per day instead, which fits years of history in a single snapshot.
+ * Built by summing hourly candles instead, they stopped at the 5000-candle snapshot limit — about 208 days
+ * — so a 1Y and a 5Y chart drew the same six months.
  */
 export async function hyperliquidDailyBars(coin: string, days: number): Promise<Array<{ start: number; close: number }>> {
-  const endTime = Date.now();
-  const startTime = endTime - days * 86_400_000;
-  const rows = await postJson<HlCandle[]>(HL_INFO, {
-    type: "candleSnapshot",
-    req: { coin, interval: "1d", startTime, endTime },
-  });
-  return rows
-    .map((row) => ({ start: row.t, close: Number(row.c) }))
-    .filter((row) => Number.isFinite(row.close) && row.close > 0)
-    .sort((left, right) => left.start - right.start);
+  return await hyperliquidCandles(coin, "1d", days * DAY_MS);
 }
 
 function pickPositive(...values: Array<number | null>): number | null {

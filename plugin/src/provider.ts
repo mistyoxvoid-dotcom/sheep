@@ -82,7 +82,7 @@ export const ALL_HISTORY_DAYS = 20_000;
 export function daysForRange(range: TimeRange): number {
   const text = String(range).toLowerCase();
   // ALL is the whole history, not a window: read as an unknown range it fell back to a month.
-  if (text.startsWith("all")) return ALL_HISTORY_DAYS;
+  if (text === "all") return ALL_HISTORY_DAYS;
   if (text.startsWith("1d") || text === "d" || text === "day") return 2;
   if (text.startsWith("5d") || text.startsWith("1w")) return 7;
   if (text.startsWith("1m") || text.startsWith("mo")) return 31;
