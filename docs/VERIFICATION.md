@@ -142,13 +142,14 @@ The regular-session open is 14:30 UTC; that check needs a market-hours run.
 ### Plugin (`cd plugin && bun test`)
 
 ```
- 38 pass
+ 40 pass
   0 fail
-Ran 38 tests across 2 files.
+Ran 40 tests across 2 files.
 ```
 
-**38, not the 41 the brief predicted.** 38 is what exists; the number of assertions is 65 and every one
-passes. Nothing was padded to reach 41.
+**40, not the 41 the brief predicted.** 38 were written for the first pass; the second-pass review in
+§9 found two defects and added one test for each, which is where the last two come from. The number of
+assertions is 70 and every one passes. Nothing was padded to reach 41.
 
 ### Full app suite (`cd fork && bun test`)
 
@@ -258,3 +259,114 @@ the pane list and the `BASIS` shortcut in that file are what both catalogs read.
 `hosts` warns that `feeds.arstechnica.com` is reachable from the plugin but not declared in
 `gloom.json`. It is not a mistake worth hiding or a source worth declaring: it is a redirect target
 one of the wire feeds can hand back. The plugin's declared `hosts` are the ones it actually calls.
+
+## 9. Second pass: every command re-run, every plugin check repeated
+
+The brief was to double-check that everything works and that the plugin holds up, with no delays. Every
+command was re-run against the throwaway `.verify/profile` (lock `gloom-independent`, cloud off, the
+hostile `conflict-feed` plugin still linked) and timed. Five defects surfaced. All five are fixed; this
+section is what each one was and what closed it.
+
+### 9.1 `BASIS` was broken on any ticker that already names its quote asset
+
+```
+$ gloom basis PERP:BTCUSDT
+error: api.binance.com answered 400
+```
+
+`readBasis` built the spot leg as `` `${upper}USDT` `` while `contractFor()` — which already handles a
+suffixed coin — was used only for the perp leg. `PERP:BTCUSDT` therefore asked Binance for the pair
+`BTCUSDTUSDT`, which does not exist. `basis BTC` worked, which is why the earlier PTY run passed and
+this did not. The same bug hit `basis BTCUSDT` and every `…USDT` ticker, i.e. most of the brief's list.
+
+Fixed by routing both legs through `contractFor` via a new exported `spotTargetFor()`, with a test that
+pins `BTCUSDT` → `BTCUSDT`, `PERP:BTCUSDT` → `BTCUSDT`, `HL:BTC` → `BTCUSDT`, `ETH` → `ETHUSDT`.
+
+### 9.2 `BASIS` sat silent for twenty seconds, then printed stale numbers
+
+The command took twelve samples at 1.5 s intervals *before writing anything*, so the reader waited
+~18 s for output that had been read at the start of the wait. It now prints the spot, perp, basis and
+funding block as soon as the first read lands, then samples the spread for the braille chart: eight
+reads at 700 ms. Total 7.8 s, output immediate, and the figures printed are the ones read.
+
+| Command | Before | After |
+|---------|--------|-------|
+| `basis PERP:BTCUSDT` | 20 756 ms, failed | 7 849 ms, correct |
+| `basis HL:BTC` | 20 554 ms | ~7 s |
+| `quote <ticker>` | 0.6–1.4 s | unchanged |
+| `news <ticker>` | 0.75–1.2 s | unchanged |
+| `news headlines` | 3.0–3.7 s (six remote feeds in parallel) | unchanged |
+
+### 9.3 News titles leaked HTML entities
+
+One `news headlines` run carried fifteen undecoded references — `Micron&#x2019;s`, `&#x2014;`,
+`&#x2018;`, `&#x201c;` — because the decoder handled `&amp;`-style names and `&#39;` but no other
+numeric form, and Yahoo's JSON titles bypassed it entirely. `plainText` now decodes `&#xNN;` and
+`&#NNN;`, and `toArticle` runs every title and summary through it, so both the RSS and the JSON paths
+are covered. Re-run: zero references in the table, and the TUI prints `Ethereum’s`.
+
+### 9.4 `independent status` warned about sources it had already neutralised
+
+```
+3 source(s) outside the lock are still enabled: asset-data-router, asset-data-router, rss.
+Run gloom independent match.
+```
+
+Running `match` then answered "No other market-data plugin was answering", so the advice was a loop.
+Two causes: the accounted list holds the plugin id `core` but was compared against the *source* id
+`asset-data-router`; and the warning counted rows as `enabled && !answers`, i.e. enabled-but-already-
+blocked — the desired state — while including the app's own news plugin. `status` and `match` now share
+one `strayPlugins()` rule (asset-data only, outside the lock, not the router's facade). `Answers` for
+the core router reads `yes` again, and the warning fires only for a real competitor: re-enabling
+`conflict-feed` by hand produced `1 market-data plugin(s) still on outside the lock: conflict-feed`,
+and `match` cleared it.
+
+### 9.5 The terminal said the data was late, and it was not
+
+The status bar read `☁ Log in ◷15m delayed` and the news pane `◷12h`, on a profile whose prices come
+straight from the venues. Two causes, both false claims rather than cosmetic noise:
+
+- `CloudUpgradeStatusWidget` set `delayed` from the *account* alone (`!hasLiveAccess`), never from what
+  feeds the screen.
+- The plugin never set `dataSource`, and `freeQuoteDelayMinutes()` treats anything that is not
+  `"live"` as the free cloud feed — so every Sheep quote was painted as fifteen minutes behind.
+
+Fixed at the cause: the plugin stamps `dataSource: "live"` (every number came from the venue's own API
+on that read; `delayed` in this app means the cloud feed, which this source never touches), the status
+widget asks `marketSourceAllowed(CLOUD_SOURCE, …)` before claiming a delay, and the news footer gates
+its twelve hours the same way. After the change the TUI log carries **zero** `◷`, `delayed` or `12h`
+occurrences while the header reads `S&P 500 $7,297.07`, the watchlist lists AAPL … TSLA, and
+`quote AAPL` reports `Feed: live · Yahoo Finance`. `15m` survives only as a chart interval button,
+which is what it is.
+
+### 9.6 One difference left in place, deliberately
+
+Spot and Hyperliquid report a trailing-24-hour move; the USD-M perp reports the change from the last
+settled daily close (`checklist` C.4). During this pass BTC had moved 8.8% on the trailing day but only
+3.2% since the 00:00 UTC close, so `quote BTCUSDT` said +8.83% beside `quote PERP:BTCUSDT` at +3.18%.
+Both numbers are right for their own reference, and the perp figure was left on the close as the brief
+requires. The host labels any perpetual's move `24h` (`isPerpetualExchange`) and hides a move less the
+literal `"none"`, so the label cannot be spelled "previous close" from the plugin side. Recorded here
+rather than papered over.
+
+### 9.7 What was re-run after the fixes
+
+| Check | Result |
+|-------|--------|
+| `cd plugin && bun test` | 40 pass, 0 fail, 70 assertions |
+| `cd plugin && tsc --noEmit` | 0 errors in the plugin's own files (8 lines, all in the vendored fork) |
+| `cd fork && bun test` | 4270 pass / 8 skip / 6 fail / 2 errors — identical to pristine upstream |
+| `cd fork && tsc --noEmit` | 94 pre-existing errors, 0 in the four files touched here |
+| `gloom plugin doctor gloom-independent` | every check ok; `browser-build ok (54KB)`; one `hosts` warn as before |
+| `gloom provider status` | `Lock: gloom-independent · Gloom Cloud: off`, every ticker on stablecoin and equity answered by `gloom-independent` |
+| `gloom independent status` / `match` | clean, and the warning proven to fire on a planted stray |
+| `quote` for AAPL, SPY, NVDA, BMNR, BTCUSDT, PERP:BTCUSDT, HL:BTC | all 7 answered by `gloom-independent`, 0.6–1.1 s each |
+| `news` for NVDA, AAPL, TSLA, BTCUSDT | 19–20 items each, newest 29 min old at 06:07 UTC |
+| TUI at 210×60 | header `S&P 500 $7,297.07`, watchlist populated, zero delay marks |
+
+`docs/upstream.patch` was regenerated against `1e3265ed` after these edits — 15 files, 769 lines — and
+`git apply --check` against a pristine worktree at that commit passes.
+
+**Still not verified:** a live extended-hours AAPL print (the regular session opens 14:30 UTC, and this
+pass ran at 06:00–06:40 UTC), and the under-60-minute bound for a quiet per-ticker wire such as AAPL at
+that hour, for the reason given in §8.

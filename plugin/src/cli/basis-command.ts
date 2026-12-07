@@ -40,17 +40,6 @@ export const basisCommand: CliCommandDef = {
     } catch (error) {
       ctx.fail(error instanceof Error ? error.message : String(error));
     }
-    const history: number[] = [];
-    // A short live sample: twelve reads, so the chart is a real series rather than one point.
-    for (let index = 0; index < 12; index += 1) {
-      try {
-        const sample = index === 0 ? reading : await readBasis(coin, venue);
-        history.push(sample.basisBps);
-      } catch {
-        // A single failed sample leaves the series short; it does not fail the command.
-      }
-      if (index < 11) await new Promise((resolve) => setTimeout(resolve, 1500));
-    }
 
     out("");
     out(`BASIS ${coin}  ${venue === "binance" ? "Binance USD-M" : "Hyperliquid"}`);
@@ -63,7 +52,23 @@ export const basisCommand: CliCommandDef = {
     out(`  ${pad("venue", 16)} ${pad("rate", 16)} ${pad("interval", 10)} ${pad("daily", 12)} ${pad("APR", 12)}`);
     out(`  ${pad(reading.perpVenue, 16)} ${pad(`${(reading.fundingRate * 100).toFixed(6)}%`, 16)} ${pad(`${reading.intervalHours}h`, 10)} ${pad(`${formatSigned(reading.fundingDailyPercent, 4)}%`, 12)} ${pad(`${formatSigned(reading.fundingApr, 3)}%`, 12)}`);
     out("");
-    out("  SPREAD (bps, last ~20s)");
+
+    // A short live sample, so the chart is a real series rather than one point. It runs after the
+    // numbers above are already on screen: the command answers at once instead of pausing first,
+    // and the figures it printed are the ones it read, not ones taken twenty seconds ago.
+    const samples = 8;
+    const intervalMs = 700;
+    const history: number[] = [reading.basisBps];
+    for (let index = 1; index < samples; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      try {
+        history.push((await readBasis(coin, venue)).basisBps);
+      } catch {
+        // A single failed sample leaves the series short; it does not fail the command.
+      }
+    }
+
+    out(`  SPREAD (bps, last ~${Math.round(((samples - 1) * intervalMs) / 1000)}s)`);
     for (const line of brailleChart(history, 48, 6)) out(`  ${line}`);
     out("");
     out(`  ${formatSigned(Math.min(...history), 1)} … ${formatSigned(Math.max(...history), 1)} bps`);

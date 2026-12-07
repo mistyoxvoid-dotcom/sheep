@@ -80,7 +80,17 @@ const HEADLINE_FEEDS: ReadonlyArray<{ url: string; source: string }> = [
 const CACHE_TTL_MS = 60_000;
 const articleCache = new Map<string, { at: number; value: NewsArticleShape[] }>();
 
-/** Strip the markup publishers put in RSS descriptions. */
+/** A numeric character reference as the character it names; anything unusable is left as written. */
+function codePoint(match: string, value: number): string {
+  if (!Number.isFinite(value) || value <= 0 || value > 0x10ffff) return match;
+  try {
+    return String.fromCodePoint(value);
+  } catch {
+    return match;
+  }
+}
+
+/** Strip the markup publishers put in RSS descriptions and in their JSON titles. */
 function plainText(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const text = value
@@ -91,7 +101,8 @@ function plainText(value: string | undefined): string | undefined {
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, "\"")
-    .replace(/&#39;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex: string) => codePoint(match, Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (match, dec: string) => codePoint(match, Number.parseInt(dec, 10)))
     .replace(/\s+/g, " ")
     .trim();
   return text === "" ? undefined : text;
@@ -126,13 +137,15 @@ export function parseFeed(xml: string, source: string): FeedItem[] {
 function toArticle(item: { title: string; link?: string; url?: string; source: string; publishedAt: Date; summary?: string }, ticker?: string): NewsArticleShape {
   const url = item.url ?? item.link ?? "";
   const id = `${item.source}:${url}`;
+  const title = plainText(item.title) ?? item.title.trim();
+  const summary = plainText(item.summary);
   return {
     id,
-    title: item.title,
+    title,
     url,
     source: item.source,
     publishedAt: item.publishedAt,
-    ...(item.summary ? { summary: item.summary } : {}),
+    ...(summary ? { summary } : {}),
     topic: ticker ? "ticker" : "markets",
     topics: ticker ? [ticker] : ["markets"],
     sectors: [],

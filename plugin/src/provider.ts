@@ -101,6 +101,10 @@ export function toQuote(venueQuote: VenueQuote, target: Target): Quote {
   const quote: Quote = {
     symbol: target.requested,
     providerId: PROVIDER_ID,
+    // Every number came from the venue's own API on this read. `delayed` in this app means the free
+    // cloud feed, which holds prints back fifteen minutes; this source never reads it, so a quote
+    // that left it unset would be marked late on every pane.
+    dataSource: "live",
     price: venueQuote.price,
     currency: venueQuote.currency,
     change: venueQuote.change,

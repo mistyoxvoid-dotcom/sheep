@@ -40,6 +40,15 @@ export function contractFor(coin: string, venue: PerpVenue): string {
 }
 
 /**
+ * The spot leg a basis read compares against: the contract's own pair, so `PERP:BTCUSDT` stays
+ * BTCUSDT instead of asking the venue for a BTCUSDTUSDT that does not exist.
+ */
+export function spotTargetFor(coin: string): ReturnType<typeof targetOf> {
+  const upper = coin.trim().toUpperCase().replace(/^PERP:/, "").replace(/^HL:/, "");
+  return targetOf(contractFor(upper, "binance"), "BINANCE-SPOT");
+}
+
+/**
  * Reads spot and perpetual side by side and normalizes the funding.
  *
  * Basis is perp minus spot in basis points (1 bp = 0.01%), so a perp trading 3 dollars above a
@@ -49,7 +58,7 @@ export function contractFor(coin: string, venue: PerpVenue): string {
  */
 export async function readBasis(coin: string, venue: PerpVenue = "binance"): Promise<BasisReading> {
   const upper = coin.trim().toUpperCase().replace(/^PERP:/, "").replace(/^HL:/, "");
-  const spotTarget = targetOf(`${upper}USDT`, "BINANCE-SPOT");
+  const spotTarget = spotTargetFor(upper);
   const perpSymbol = contractFor(upper, venue);
   const perpTarget = venue === "hyperliquid"
     ? targetOf(perpSymbol, "HYPERLIQUID")

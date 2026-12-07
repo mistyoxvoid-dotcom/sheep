@@ -9,6 +9,8 @@ import { CLOUD_PLAN_KEY, useCloudAccessFooter, useCloudUpgradeAction } from "../
 import { cloudNewsFreshness, cloudPlanRealtimeAccess } from "../../../../shared/report-freshness";
 import { apiClient } from "../../../../../../api-client";
 import { CLOUD_NEWS_DELAY_HOURS } from "../../../../../../api-client/plan-access";
+import { CLOUD_SOURCE, marketSourceAllowed } from "../../../../../../config/independent-baseline";
+import { useAppConfig } from "../../../../../../public/pane-hooks";
 import { usePaneStatusLinkFooter } from "../../../../../../components/layout/pane/status-footer";
 import { useRemoteUiNode } from "../../../../../../remote/semantic-tree";
 
@@ -57,14 +59,18 @@ export function useNewsArticleFooter({
   regionalAccess,
 }: UseNewsArticleFooterOptions) {
   const language = useAppLanguage();
+  const config = useAppConfig();
   const delayLabel = tf("{count}h", { count: CLOUD_NEWS_DELAY_HOURS });
   const realtime = regionalAccess === undefined ? newsFeedRealtime(feedAccess) : null;
+  // A profile whose news comes from an independent source has no cloud wire to hold back, so the
+  // free tier's twelve hours are not what the reader is seeing and the footer must not promise them.
+  const cloudDeliversNews = marketSourceAllowed(CLOUD_SOURCE, "news", config);
   const preview = regionalAccess && !regionalAccess.pro && regionalAccess.locked > 0;
   const openPro = useCloudUpgradeAction("regional-news-footer");
   const { access, hint: upgradeHint, segment } = useCloudAccessFooter({
     delayLabel,
     focused,
-    degraded: realtime === false,
+    degraded: realtime === false && cloudDeliversNews,
     segmentId: "news-access",
     placement: "news-footer",
     shortcutScope: `${registrationId}:news-upgrade`,

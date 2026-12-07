@@ -1,3 +1,152 @@
+diff --git a/src/cli/commands/independent.ts b/src/cli/commands/independent.ts
+new file mode 100644
+index 0000000..c84852b
+--- /dev/null
++++ b/src/cli/commands/independent.ts
+@@ -0,0 +1,143 @@
++import { saveConfig } from "../../data/config/store";
++import {
++  applyIndependentBaseline,
++  CLOUD_SOURCE,
++  INDEPENDENT_SOURCE,
++} from "../../config/independent-baseline";
++import type { CliCommandDef } from "../../types/plugin";
++import { withCliServices } from "../context";
++import { CLI_COMMAND_GROUPS } from "../help";
++
++/** Kinds that answer with a price or a headline: whichever of these is live is the market data. */
++const LOCKED_KINDS: readonly string[] = ["asset-data", "news"];
++
++/**
++ * Sources the lock itself accounts for, so they are never reported as conflicts: the independent source,
++ * the cloud (turned off by the baseline), and `core` — the router's own aggregate facade, which is the
++ * reader of every source rather than a competing one.
++ */
++const ACCOUNTED_SOURCES: readonly string[] = [INDEPENDENT_SOURCE, CLOUD_SOURCE, "core"];
++
++interface SourceRow {
++  source: string;
++  kind: string;
++  plugin: string;
++  enabled: boolean;
++  answers: boolean;
++}
++
++/**
++ * Every market data and news source the profile knows about, with whether the lock lets it answer.
++ * `answers` is false for the cloud by construction: it is a disabled source in a profile on the baseline.
++ */
++function sourceRows(
++  capabilities: {
++    manifests(options?: { includeDisabled?: boolean }): Array<{ id: string; kind: string; sourceId?: string }>;
++    get(id: string): { pluginId: string } | undefined;
++  },
++  config: { marketDataSource?: string; disabledSources?: string[]; disabledPlugins?: string[] },
++): SourceRow[] {
++  const disabledSources = new Set(config.disabledSources ?? []);
++  const disabledPlugins = new Set(config.disabledPlugins ?? []);
++  const lock = config.marketDataSource;
++  return capabilities.manifests({ includeDisabled: true })
++    .filter((manifest) => LOCKED_KINDS.includes(manifest.kind))
++    .map((manifest) => {
++      const source = manifest.sourceId ?? manifest.id;
++      const plugin = capabilities.get(manifest.id)?.pluginId ?? "?";
++      const enabled = !disabledSources.has(source) && !disabledPlugins.has(plugin);
++      const locked = !lock || source === lock || ACCOUNTED_SOURCES.includes(source) || ACCOUNTED_SOURCES.includes(plugin);
++      return { source, kind: manifest.kind, plugin, enabled, answers: enabled && locked };
++    })
++    .sort((left, right) => left.source.localeCompare(right.source) || left.kind.localeCompare(right.kind));
++}
++
++/**
++ * Competing price feeds that are still on: an asset-data source outside the lock, other than the router's
++ * own core facade. News is excluded because the app's wire is not a market-data source, and a source the
++ * lock already holds off is reported by the lock itself — calling those strays would send a reader to a
++ * command with nothing to do.
++ */
++function strayPlugins(rows: SourceRow[]): string[] {
++  return [...new Set(rows
++    .filter((row) => row.kind === "asset-data" && row.enabled)
++    .filter((row) => !ACCOUNTED_SOURCES.includes(row.source) && !ACCOUNTED_SOURCES.includes(row.plugin))
++    .filter((row) => row.plugin !== "?")
++    .map((row) => row.plugin))];
++}
++
++const sourceCommand: CliCommandDef = {
++  name: "independent",
++  description: "Show or enforce the independent market-data baseline (no Gloom Cloud, no other source)",
++  help: {
++    group: CLI_COMMAND_GROUPS.app,
++    usage: ["independent status", "independent match"],
++    examples: ["independent status", "independent match"],
++    sections: [{
++      title: "Commands",
++      lines: [
++        "status   Which sources may answer, and whether the profile is on the baseline",
++        "match    Move this profile onto the baseline: lock the independent source, turn the cloud off,",
++        "         and disable any other plugin that answers with prices or news",
++      ],
++    }],
++  },
++  execute: async (args, ctx) => {
++    const action = args[0] ?? "status";
++    if (action !== "status" && action !== "match") ctx.fail("Usage: gloom independent status|match");
++    await withCliServices(ctx, async (services) => {
++      const config = services.config;
++      const rows = sourceRows(services.services.pluginRegistry.capabilities, config);
++
++      if (action === "status") {
++        const lock = config.marketDataSource || "(none: any source may answer)";
++        const cloud = (config.disabledSources ?? []).includes(CLOUD_SOURCE) ? "off" : "ON";
++        const strays = strayPlugins(rows);
++        process.stdout.write(`Lock: ${lock} \u00b7 Gloom Cloud: ${cloud}\n`);
++        if (strays.length > 0) {
++          process.stdout.write(`${strays.length} market-data plugin(s) still on outside the lock: ${strays.join(", ")}. Run gloom independent match.\n`);
++        }
++        process.stdout.write("\n");
++        ctx.printResult({ data: rows }, {
++          columns: [
++            { key: "source", header: "Source" },
++            { key: "kind", header: "Kind" },
++            { key: "plugin", header: "Plugin" },
++            { key: "enabled", header: "Enabled" },
++            { key: "answers", header: "Answers" },
++          ],
++        });
++        return;
++      }
++
++      // match: lock, turn the cloud off, and disable every other plugin that answers with prices or news.
++      // The strays are read against the BASELINE we are about to write, not the lock in force: a profile
++      // with no lock yet has every source "answering", and those are exactly the ones to switch off.
++      const baseline = applyIndependentBaseline(config);
++      // Only competing PRICE feeds are strays. The app's own news plugin (wire aggregation, panes) is not a
++      // market-data source and disabling it would take the news UI away along with a plugin nobody installed
++      // to compete with us.
++      const strays = strayPlugins(rows);
++      const changedPlugins = strays.filter((plugin) => !(baseline.config.disabledPlugins ?? []).includes(plugin));
++      const next = changedPlugins.length > 0
++        ? { ...baseline.config, disabledPlugins: [...(baseline.config.disabledPlugins ?? []), ...changedPlugins] }
++        : baseline.config;
++      const writes = baseline.changed || changedPlugins.length > 0;
++      if (writes && !ctx.cliOptions.dryRun) await saveConfig(next);
++
++      const notes: string[] = [];
++      notes.push(`Lock: ${next.marketDataSource} (${baseline.changed ? "set" : "already set"})`);
++      notes.push(`Gloom Cloud: ${(next.disabledSources ?? []).includes(CLOUD_SOURCE) ? "off" : "ON"}`);
++      notes.push(changedPlugins.length > 0
++        ? `Disabled ${changedPlugins.length} other market-data plugin(s): ${changedPlugins.join(", ")}`
++        : "No other market-data plugin was answering");
++      if (!rows.some((row) => row.source === INDEPENDENT_SOURCE)) {
++        notes.push(`The independent source is not installed. Install it with: gloom install ./plugin`);
++      }
++      const verb = writes ? (ctx.cliOptions.dryRun ? "Would write" : "Wrote") : "Nothing to write for";
++      process.stdout.write(`${notes.join("\n")}\n${verb} ${services.dataDir}\n`);
++    });
++  },
++};
++
++export { sourceCommand };
 diff --git a/src/cli/commands/market/news.ts b/src/cli/commands/market/news.ts
 index e0e9b1f..922e68c 100644
 --- a/src/cli/commands/market/news.ts
@@ -182,6 +331,273 @@ index 4d180f5..cdf4176 100644
    const stripped = stripStrayEdges(rawArg);
    const raw = stripped.text || rawArg;
    const terminal = terminalCode === undefined ? readTerminalListingCode(raw) : terminalCode;
+diff --git a/src/cli/listing-arg/perp-aliases.test.ts b/src/cli/listing-arg/perp-aliases.test.ts
+new file mode 100644
+index 0000000..8ffb722
+--- /dev/null
++++ b/src/cli/listing-arg/perp-aliases.test.ts
+@@ -0,0 +1,53 @@
++import { describe, expect, test } from "bun:test";
++import { expandPerpAlias } from "./perp-aliases";
++
++describe("PERP and HL aliases", () => {
++  test("PERP:ETH is the Binance USD-M contract", () => {
++    expect(expandPerpAlias("PERP:ETH")).toBe("ETHUSDT:BINANCE");
++  });
++
++  test("PERP:BTC is the Binance USD-M contract", () => {
++    expect(expandPerpAlias("PERP:BTC")).toBe("BTCUSDT:BINANCE");
++  });
++
++  test("a coin already spelled as a contract is not suffixed twice", () => {
++    expect(expandPerpAlias("PERP:ETHUSDT")).toBe("ETHUSDT:BINANCE");
++    expect(expandPerpAlias("PERP:BTCUSDC")).toBe("BTCUSDC:BINANCE");
++  });
++
++  test("the alias is case-insensitive", () => {
++    expect(expandPerpAlias("perp:eth")).toBe("ETHUSDT:BINANCE");
++    expect(expandPerpAlias("Perp:Sol")).toBe("SOLUSDT:BINANCE");
++  });
++
++  test("a leading dollar sign is ignored, as every other symbol argument does", () => {
++    expect(expandPerpAlias("$PERP:ETH")).toBe("ETHUSDT:BINANCE");
++  });
++
++  test("HL:ETH is the Hyperliquid listing", () => {
++    expect(expandPerpAlias("HL:ETH")).toBe("ETH:HYPERLIQUID");
++  });
++
++  test("HYPERLIQUID:ETH is spelled out too", () => {
++    expect(expandPerpAlias("HYPERLIQUID:ETH")).toBe("ETH:HYPERLIQUID");
++  });
++
++  test("a Hyperliquid builder dex market keeps its dex", () => {
++    expect(expandPerpAlias("HL:xyz:BRENTOIL")).toBe("xyz-BRENTOIL:HYPERLIQUID");
++  });
++
++  test("a spot pair named as a perpetual is left to the normal parser", () => {
++    expect(expandPerpAlias("PERP:BTC-USD")).toBeNull();
++  });
++
++  test("an ordinary symbol is not touched", () => {
++    expect(expandPerpAlias("AAPL")).toBeNull();
++    expect(expandPerpAlias("ETHUSDT:BINANCE")).toBeNull();
++    expect(expandPerpAlias("^TNX")).toBeNull();
++  });
++
++  test("an empty alias is refused", () => {
++    expect(expandPerpAlias("PERP:")).toBeNull();
++    expect(expandPerpAlias("HL:")).toBeNull();
++  });
++});
+diff --git a/src/cli/listing-arg/perp-aliases.ts b/src/cli/listing-arg/perp-aliases.ts
+new file mode 100644
+index 0000000..e2cd89b
+--- /dev/null
++++ b/src/cli/listing-arg/perp-aliases.ts
+@@ -0,0 +1,47 @@
++/**
++ * Terminal spellings for perpetual markets.
++ *
++ * The host spells a perpetual as the venue's own listing (`ETHUSDT:BINANCE`, `ETH:HYPERLIQUID`), and the
++ * listing resolver rejects anything it cannot find a listing for. `PERP:ETH` and `HL:ETH` are the
++ * spellings this tree's readers type, so they are expanded to the host's own listing before parsing
++ * looks at the argument at all: by then there is nothing left to validate against a listing it does not know.
++ */
++
++/** Binance USD-M quote suffixes: a coin already spelled as a contract is left alone. */
++const CONTRACT_SUFFIX = /(USDT|USDC|BUSD|FDUSD|TUSD)$/;
++
++const QUOTE_CURRENCY = /^(USDT|USDC|BUSD|FDUSD|TUSD)$/;
++
++/**
++ * The host listing `raw` names through a perp alias, or null when it names none.
++ *
++ * - `PERP:ETH` -> `ETHUSDT:BINANCE` (Binance USD-M futures)
++ * - `PERP:ETHUSDT` -> `ETHUSDT:BINANCE`
++ * - `HL:ETH` -> `ETH:HYPERLIQUID`
++ * - `HL:xyz:BRENTOIL` -> `xyz-BRENTOIL:HYPERLIQUID` (a builder dex market)
++ */
++export function expandPerpAlias(raw: string): string | null {
++  const trimmed = raw.trim().replace(/^\$/, "");
++  const match = /^(PERP|HL|HYPERLIQUID):(.+)$/i.exec(trimmed);
++  if (!match) return null;
++  const kind = match[1]!.toUpperCase();
++  const rest = match[2]!.trim();
++  if (!rest) return null;
++  if (kind === "PERP") {
++    const coin = rest.replace(/[\s/]/g, "").toUpperCase();
++    if (!coin) return null;
++    // A spot pair named outright (`PERP:BTC-USD`) is not a contract; the venue's contracts carry no dash.
++    if (coin.includes("-")) return null;
++    const contract = CONTRACT_SUFFIX.test(coin) || QUOTE_CURRENCY.test(coin) ? coin : `${coin}USDT`;
++    return `${contract}:BINANCE`;
++  }
++  // Hyperliquid: `ETH` is its default dex, `xyz:BRENTOIL` a builder dex market.
++  const parts = rest.split(":");
++  if (parts.length === 2) {
++    const [dex, coin] = parts as [string, string];
++    if (!dex || !coin) return null;
++    return `${dex.toLowerCase()}-${coin.toUpperCase()}:HYPERLIQUID`;
++  }
++  const coin = rest.toUpperCase();
++  return coin ? `${coin}:HYPERLIQUID` : null;
++}
+diff --git a/src/config/independent-baseline.test.ts b/src/config/independent-baseline.test.ts
+new file mode 100644
+index 0000000..1f177ad
+--- /dev/null
++++ b/src/config/independent-baseline.test.ts
+@@ -0,0 +1,81 @@
++import { describe, expect, test } from "bun:test";
++import type { AppConfig } from "../types/config";
++import { applyIndependentBaseline, CLOUD_SOURCE, marketSourceAllowed } from "./independent-baseline";
++
++function config(overrides: Partial<AppConfig> = {}): AppConfig {
++  return {
++    dataDir: "/tmp/sheep-test",
++    disabledPlugins: [],
++    disabledSources: [],
++    pluginConfig: {},
++    ...overrides,
++  } as AppConfig;
++}
++
++describe("the independent baseline", () => {
++  test("a fresh profile locks the source and turns the cloud off", () => {
++    const result = applyIndependentBaseline(config());
++    expect(result.changed).toBe(true);
++    expect(result.config.marketDataSource).toBe("gloom-independent");
++    expect(result.config.disabledSources).toContain(CLOUD_SOURCE);
++  });
++
++  test("an existing profile that had the cloud on is migrated by the same call", () => {
++    const result = applyIndependentBaseline(config({ disabledSources: [], marketDataSource: undefined }));
++    expect(result.config.disabledSources).toEqual([CLOUD_SOURCE]);
++  });
++
++  test("a profile already on the baseline is not rewritten", () => {
++    const on = config({ marketDataSource: "gloom-independent", disabledSources: [CLOUD_SOURCE] });
++    const result = applyIndependentBaseline(on);
++    expect(result.changed).toBe(false);
++    expect(result.config).toBe(on);
++  });
++
++  test("other disabled sources the reader chose are kept", () => {
++    const result = applyIndependentBaseline(config({ disabledSources: ["some-broker"] }));
++    expect(result.config.disabledSources).toContain("some-broker");
++    expect(result.config.disabledSources).toContain(CLOUD_SOURCE);
++  });
++
++  test("the cloud is not listed twice", () => {
++    const result = applyIndependentBaseline(config({ disabledSources: [CLOUD_SOURCE] }));
++    expect(result.config.disabledSources.filter((id) => id === CLOUD_SOURCE)).toHaveLength(1);
++  });
++
++  test("an explicit empty lock is the opt-out and is left alone", () => {
++    const optedOut = config({ marketDataSource: "", disabledSources: [] });
++    const result = applyIndependentBaseline(optedOut);
++    expect(result.changed).toBe(false);
++    expect(result.config).toBe(optedOut);
++    expect(result.config.disabledSources).toEqual([]);
++  });
++});
++
++describe("the lock at routing time", () => {
++  const locked = { marketDataSource: "gloom-independent" } as Pick<AppConfig, "marketDataSource">;
++
++  test("the locked source answers", () => {
++    expect(marketSourceAllowed("gloom-independent", "asset-data", locked)).toBe(true);
++    expect(marketSourceAllowed("gloom-independent", "news", locked)).toBe(true);
++  });
++
++  test("another market source does not answer, whatever plugin installed it", () => {
++    expect(marketSourceAllowed("gloomberb-cloud", "asset-data", locked)).toBe(false);
++    expect(marketSourceAllowed("alpaca-data", "asset-data", locked)).toBe(false);
++    expect(marketSourceAllowed("some-marketplace-feed", "news", locked)).toBe(false);
++  });
++
++  test("the router's own facade still answers: it is the reader, not a source", () => {
++    expect(marketSourceAllowed("router", "asset-data", locked, new Set(["router"]))).toBe(true);
++  });
++
++  test("kinds outside market data are untouched by the lock", () => {
++    expect(marketSourceAllowed("a-broker", "plugin-service", locked)).toBe(true);
++    expect(marketSourceAllowed("a-series", "chart-series", locked)).toBe(true);
++  });
++
++  test("without a lock every source answers as before", () => {
++    expect(marketSourceAllowed("alpaca-data", "asset-data", {} as Pick<AppConfig, "marketDataSource">)).toBe(true);
++  });
++});
+diff --git a/src/config/independent-baseline.ts b/src/config/independent-baseline.ts
+new file mode 100644
+index 0000000..7751bfb
+--- /dev/null
++++ b/src/config/independent-baseline.ts
+@@ -0,0 +1,62 @@
++import type { AppConfig } from "../types/config";
++
++/**
++ * Sheep's market-data lock.
++ *
++ * Every price, change, headline and basis number has to come from the independent source, so a profile
++ * asks one source for market data and news and nothing else, and the cloud's market sources start off.
++ * `marketDataSource` is that lock. An empty string is the explicit opt-out: a reader who sets it by hand
++ * gets the stock behaviour back and nothing here touches the profile again.
++ */
++
++/** The plugin id of this tree's market-data and news source. */
++export const INDEPENDENT_SOURCE = "gloom-independent";
++
++/** Gloom Cloud's source id, off in every profile that keeps the lock. */
++export const CLOUD_SOURCE = "gloomberb-cloud";
++
++/** Kinds the lock governs: everything that answers with a price or a headline. */
++export const LOCKED_CAPABILITY_KINDS: readonly string[] = ["asset-data", "news"];
++
++export interface BaselineResult {
++  config: AppConfig;
++  changed: boolean;
++}
++
++/**
++ * Applies the lock to a loaded or saved config. Idempotent: a profile already on the baseline comes back
++ * unchanged with `changed: false`, so callers can decide whether a write is needed.
++ */
++export function applyIndependentBaseline(config: AppConfig): BaselineResult {
++  if (config.marketDataSource === "") return { config, changed: false };
++  const disabledSources = config.disabledSources ?? [];
++  const lockMissing = config.marketDataSource !== INDEPENDENT_SOURCE;
++  const cloudOn = !disabledSources.includes(CLOUD_SOURCE);
++  if (!lockMissing && !cloudOn) return { config, changed: false };
++  return {
++    config: {
++      ...config,
++      marketDataSource: INDEPENDENT_SOURCE,
++      disabledSources: cloudOn ? [...disabledSources, CLOUD_SOURCE] : disabledSources,
++    },
++    changed: true,
++  };
++}
++
++/**
++ * Whether a capability of `kind` from `sourceId` may answer while the lock is on. The router's own
++ * aggregate facade (`internalIds`) is always allowed: it is the reader, not a source.
++ */
++export function marketSourceAllowed(
++  sourceId: string | undefined,
++  kind: string,
++  config: Pick<AppConfig, "marketDataSource">,
++  internalIds: ReadonlySet<string> = new Set(),
++): boolean {
++  const lock = config.marketDataSource;
++  if (!lock) return true;
++  if (!LOCKED_CAPABILITY_KINDS.includes(kind)) return true;
++  if (!sourceId) return true;
++  if (sourceId === lock) return true;
++  return internalIds.has(sourceId);
++}
 diff --git a/src/data/config/store/normalize.ts b/src/data/config/store/normalize.ts
 index 960a7a5..8caf387 100644
 --- a/src/data/config/store/normalize.ts
@@ -218,6 +634,75 @@ index 960a7a5..8caf387 100644
  }
  
  function withHeaderMarket(headerMarket: AppConfig["headerMarket"]): Pick<AppConfig, "headerMarket"> {
+diff --git a/src/plugins/builtin/cloud/upgrade-status-widget.tsx b/src/plugins/builtin/cloud/upgrade-status-widget.tsx
+index e4b4b25..e6f2ef9 100644
+--- a/src/plugins/builtin/cloud/upgrade-status-widget.tsx
++++ b/src/plugins/builtin/cloud/upgrade-status-widget.tsx
+@@ -10,6 +10,8 @@ import { useThemeColors } from "../../../theme/theme-context";
+ import { chatController, type ChatController } from "./chat/controller";
+ import { useCloudPlanAction, useCloudUpgradeAction } from "../../cloud-ui";
+ import { CLOUD_QUOTE_DELAY_MINUTES, resolvePlanAccess } from "../../../api-client/plan-access";
++import { CLOUD_SOURCE, marketSourceAllowed } from "../../../config/independent-baseline";
++import { useAppConfig } from "../../../public/react";
+ import { logFailure } from "../../../utils/log-failure";
+ import {
+   NARROW_STATUS_BAR_COLUMNS,
+@@ -38,8 +40,12 @@ export function CloudUpgradeStatusWidget({ controller = chatController }: CloudU
+   const { nativePaneChrome } = useUiCapabilities();
+   // The status bar takes no keyboard focus; the chip names the command instead.
+   const commandBarKey = useCommandBarShortcut();
++  const config = useAppConfig();
+   const [access, setAccess] = useState(() => resolvePlanAccess(apiClient.getCurrentUser()));
+-  const delayed = !access.isTrialActive && !access.hasLiveAccess;
++  // The note is about the free plan's cloud quotes. A profile locked to an independent source is not
++  // fed by the cloud at all, so nothing here is late and the bar must not say that it is.
++  const cloudDeliversQuotes = marketSourceAllowed(CLOUD_SOURCE, "asset-data", config);
++  const delayed = cloudDeliversQuotes && !access.isTrialActive && !access.hasLiveAccess;
+   // The bar holds back its usual columns for the widgets' own text, which
+   // this one shares with the account chip beside it: half of them are its
+   // own. The note says "delayed" where the row has room for what it draws
+@@ -79,7 +85,7 @@ export function CloudUpgradeStatusWidget({ controller = chatController }: CloudU
+       />
+     );
+   }
+-  if (access.hasLiveAccess) return null;
++  if (!delayed) return null;
+ 
+   const mark = <DelayedMark minutes={CLOUD_QUOTE_DELAY_MINUTES} />;
+   const detail = tf("{delay} delayed", { delay: `${CLOUD_QUOTE_DELAY_MINUTES}m` });
+diff --git a/src/plugins/builtin/markets/news/wire/news/footer.ts b/src/plugins/builtin/markets/news/wire/news/footer.ts
+index 26201c2..d8f3ec9 100644
+--- a/src/plugins/builtin/markets/news/wire/news/footer.ts
++++ b/src/plugins/builtin/markets/news/wire/news/footer.ts
+@@ -9,6 +9,8 @@ import { CLOUD_PLAN_KEY, useCloudAccessFooter, useCloudUpgradeAction } from "../
+ import { cloudNewsFreshness, cloudPlanRealtimeAccess } from "../../../../shared/report-freshness";
+ import { apiClient } from "../../../../../../api-client";
+ import { CLOUD_NEWS_DELAY_HOURS } from "../../../../../../api-client/plan-access";
++import { CLOUD_SOURCE, marketSourceAllowed } from "../../../../../../config/independent-baseline";
++import { useAppConfig } from "../../../../../../public/pane-hooks";
+ import { usePaneStatusLinkFooter } from "../../../../../../components/layout/pane/status-footer";
+ import { useRemoteUiNode } from "../../../../../../remote/semantic-tree";
+ 
+@@ -57,14 +59,18 @@ export function useNewsArticleFooter({
+   regionalAccess,
+ }: UseNewsArticleFooterOptions) {
+   const language = useAppLanguage();
++  const config = useAppConfig();
+   const delayLabel = tf("{count}h", { count: CLOUD_NEWS_DELAY_HOURS });
+   const realtime = regionalAccess === undefined ? newsFeedRealtime(feedAccess) : null;
++  // A profile whose news comes from an independent source has no cloud wire to hold back, so the
++  // free tier's twelve hours are not what the reader is seeing and the footer must not promise them.
++  const cloudDeliversNews = marketSourceAllowed(CLOUD_SOURCE, "news", config);
+   const preview = regionalAccess && !regionalAccess.pro && regionalAccess.locked > 0;
+   const openPro = useCloudUpgradeAction("regional-news-footer");
+   const { access, hint: upgradeHint, segment } = useCloudAccessFooter({
+     delayLabel,
+     focused,
+-    degraded: realtime === false,
++    degraded: realtime === false && cloudDeliversNews,
+     segmentId: "news-access",
+     placement: "news-footer",
+     shortcutScope: `${registrationId}:news-upgrade`,
 diff --git a/src/plugins/registry/index.ts b/src/plugins/registry/index.ts
 index 8e17240..7f686ce 100644
 --- a/src/plugins/registry/index.ts

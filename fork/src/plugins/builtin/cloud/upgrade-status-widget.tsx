@@ -10,6 +10,8 @@ import { useThemeColors } from "../../../theme/theme-context";
 import { chatController, type ChatController } from "./chat/controller";
 import { useCloudPlanAction, useCloudUpgradeAction } from "../../cloud-ui";
 import { CLOUD_QUOTE_DELAY_MINUTES, resolvePlanAccess } from "../../../api-client/plan-access";
+import { CLOUD_SOURCE, marketSourceAllowed } from "../../../config/independent-baseline";
+import { useAppConfig } from "../../../public/react";
 import { logFailure } from "../../../utils/log-failure";
 import {
   NARROW_STATUS_BAR_COLUMNS,
@@ -38,8 +40,12 @@ export function CloudUpgradeStatusWidget({ controller = chatController }: CloudU
   const { nativePaneChrome } = useUiCapabilities();
   // The status bar takes no keyboard focus; the chip names the command instead.
   const commandBarKey = useCommandBarShortcut();
+  const config = useAppConfig();
   const [access, setAccess] = useState(() => resolvePlanAccess(apiClient.getCurrentUser()));
-  const delayed = !access.isTrialActive && !access.hasLiveAccess;
+  // The note is about the free plan's cloud quotes. A profile locked to an independent source is not
+  // fed by the cloud at all, so nothing here is late and the bar must not say that it is.
+  const cloudDeliversQuotes = marketSourceAllowed(CLOUD_SOURCE, "asset-data", config);
+  const delayed = cloudDeliversQuotes && !access.isTrialActive && !access.hasLiveAccess;
   // The bar holds back its usual columns for the widgets' own text, which
   // this one shares with the account chip beside it: half of them are its
   // own. The note says "delayed" where the row has room for what it draws
@@ -79,7 +85,7 @@ export function CloudUpgradeStatusWidget({ controller = chatController }: CloudU
       />
     );
   }
-  if (access.hasLiveAccess) return null;
+  if (!delayed) return null;
 
   const mark = <DelayedMark minutes={CLOUD_QUOTE_DELAY_MINUTES} />;
   const detail = tf("{delay} delayed", { delay: `${CLOUD_QUOTE_DELAY_MINUTES}m` });

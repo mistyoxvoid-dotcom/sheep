@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { brailleChart, brailleSparkline, formatSigned } from "../braille.ts";
-import { buildBasis, contractFor } from "../basis.ts";
+import { buildBasis, contractFor, spotTargetFor } from "../basis.ts";
 import { annualizedPercent, dailyPercent } from "../funding.ts";
 import { parseFeed } from "../news.ts";
 import { daysForRange } from "../provider.ts";
@@ -210,5 +210,20 @@ describe("news feed parsing", () => {
   test("strips markup and decodes entities from the description", () => {
     const first = parseFeed(rss, "Test Wire")[0]!;
     expect(first.summary).toBe("Shares rose & kept going");
+  });
+
+  test("decodes the numeric entities publishers put in titles", () => {
+    const wire = `<rss><channel><item><title>Micron&#x2019;s stock &amp; more &#8212; today</title>` +
+      `<link>https://example.com/c</link><pubDate>Mon, 07 Dec 2026 04:00:00 GMT</pubDate></item></channel></rss>`;
+    expect(parseFeed(wire, "Test Wire")[0]!.title).toBe("Micron\u2019s stock & more \u2014 today");
+  });
+});
+
+describe("basis spot leg", () => {
+  test("a contract that already names its quote asset keeps exactly one", () => {
+    expect(spotTargetFor("BTCUSDT")?.symbol).toBe("BTCUSDT");
+    expect(spotTargetFor("PERP:BTCUSDT")?.symbol).toBe("BTCUSDT");
+    expect(spotTargetFor("HL:BTC")?.symbol).toBe("BTCUSDT");
+    expect(spotTargetFor("ETH")?.symbol).toBe("ETHUSDT");
   });
 });

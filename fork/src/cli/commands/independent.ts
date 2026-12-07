@@ -46,10 +46,24 @@ function sourceRows(
       const source = manifest.sourceId ?? manifest.id;
       const plugin = capabilities.get(manifest.id)?.pluginId ?? "?";
       const enabled = !disabledSources.has(source) && !disabledPlugins.has(plugin);
-      const locked = !lock || source === lock || ACCOUNTED_SOURCES.includes(source);
+      const locked = !lock || source === lock || ACCOUNTED_SOURCES.includes(source) || ACCOUNTED_SOURCES.includes(plugin);
       return { source, kind: manifest.kind, plugin, enabled, answers: enabled && locked };
     })
     .sort((left, right) => left.source.localeCompare(right.source) || left.kind.localeCompare(right.kind));
+}
+
+/**
+ * Competing price feeds that are still on: an asset-data source outside the lock, other than the router's
+ * own core facade. News is excluded because the app's wire is not a market-data source, and a source the
+ * lock already holds off is reported by the lock itself — calling those strays would send a reader to a
+ * command with nothing to do.
+ */
+function strayPlugins(rows: SourceRow[]): string[] {
+  return [...new Set(rows
+    .filter((row) => row.kind === "asset-data" && row.enabled)
+    .filter((row) => !ACCOUNTED_SOURCES.includes(row.source) && !ACCOUNTED_SOURCES.includes(row.plugin))
+    .filter((row) => row.plugin !== "?")
+    .map((row) => row.plugin))];
 }
 
 const sourceCommand: CliCommandDef = {
@@ -78,10 +92,10 @@ const sourceCommand: CliCommandDef = {
       if (action === "status") {
         const lock = config.marketDataSource || "(none: any source may answer)";
         const cloud = (config.disabledSources ?? []).includes(CLOUD_SOURCE) ? "off" : "ON";
-        const strays = rows.filter((row) => row.enabled && !row.answers).map((row) => row.source);
+        const strays = strayPlugins(rows);
         process.stdout.write(`Lock: ${lock} \u00b7 Gloom Cloud: ${cloud}\n`);
         if (strays.length > 0) {
-          process.stdout.write(`${strays.length} source(s) outside the lock are still enabled: ${strays.join(", ")}. Run gloom independent match.\n`);
+          process.stdout.write(`${strays.length} market-data plugin(s) still on outside the lock: ${strays.join(", ")}. Run gloom independent match.\n`);
         }
         process.stdout.write("\n");
         ctx.printResult({ data: rows }, {
@@ -103,10 +117,7 @@ const sourceCommand: CliCommandDef = {
       // Only competing PRICE feeds are strays. The app's own news plugin (wire aggregation, panes) is not a
       // market-data source and disabling it would take the news UI away along with a plugin nobody installed
       // to compete with us.
-      const strays = [...new Set(rows
-        .filter((row) => row.kind === "asset-data" && row.enabled && !ACCOUNTED_SOURCES.includes(row.source))
-        .map((row) => row.plugin))]
-        .filter((plugin) => plugin !== "?" && plugin !== "core");
+      const strays = strayPlugins(rows);
       const changedPlugins = strays.filter((plugin) => !(baseline.config.disabledPlugins ?? []).includes(plugin));
       const next = changedPlugins.length > 0
         ? { ...baseline.config, disabledPlugins: [...(baseline.config.disabledPlugins ?? []), ...changedPlugins] }
