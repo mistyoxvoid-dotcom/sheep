@@ -255,6 +255,20 @@ describe("ticker to venue", () => {
     expect(targetOf("BRK-B", "")?.symbol).toBe("BRK-B");
   });
 
+  test("a listing Yahoo suffixes is asked for with its venue, which a share-class dash would break", () => {
+    expect(targetOf("0700", "HKEX")?.symbol).toBe("0700.HK");
+    expect(targetOf("VOD", "LSE")?.symbol).toBe("VOD.L");
+    expect(targetOf("7203", "JPX")?.symbol).toBe("7203.T");
+    expect(targetOf("SAP", "XETRA")?.symbol).toBe("SAP.DE");
+    expect(targetOf("MC", "EPA")?.symbol).toBe("MC.PA");
+    expect(targetOf("ASML", "AMS")?.symbol).toBe("ASML.AS");
+    expect(targetOf("SHOP", "TSX")?.symbol).toBe("SHOP.TO");
+    // The ticker already names its venue, so the single letter after the dot is not a share class.
+    expect(targetOf("7203.T", "")?.symbol).toBe("7203.T");
+    expect(targetOf("7203:JPX", "")?.symbol).toBe("7203.T");
+    expect(targetOf("0700.HK", "")?.symbol).toBe("0700.HK");
+  });
+
   test("an index and a currency pair keep their symbols", () => {
     expect(targetOf("^TNX", "")?.symbol).toBe("^TNX");
     expect(targetOf("EURUSD=X", "")?.symbol).toBe("EURUSD=X");

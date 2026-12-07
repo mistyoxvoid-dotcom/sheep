@@ -55,6 +55,17 @@ const US_EXCHANGES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Exchanges Yahoo spells by suffixing the ticker (`0700.HK`, `VOD.L`, `7203.T`).
+ *
+ * Without these a Codex listing went to Yahoo unsuffixed, so `0700:HKEX` asked for `0700` and came back
+ * "no quote provider available" for every Hong Kong, London, Tokyo, German and Canadian share.
+ */
+const YAHOO_EXCHANGE_SUFFIX: Readonly<Record<string, string>> = {
+  HKEX: ".HK", LSE: ".L", JPX: ".T", TSE: ".T", XETRA: ".DE", TSX: ".TO", TSXV: ".V",
+  EPA: ".PA", AMS: ".AS", BRU: ".BR", LIS: ".LS", SWX: ".SW", BIT: ".MI", VIE: ".VI",
+};
+
+/**
  * Codes that may follow a colon in a ticker (`ETHUSDT:BINANCE`, `AAPL:NASDAQ`).
  *
  * A colon also separates a Hyperliquid builder dex (`xyz:BRENTOIL`), which is NOT an exchange, so a
@@ -62,7 +73,8 @@ const US_EXCHANGES: ReadonlySet<string> = new Set([
  * become the symbol "XYZ" on an exchange called BRENTOIL.
  */
 const INLINE_EXCHANGE_CODES: ReadonlySet<string> = new Set([
-  ...PERP_EXCHANGES, ...US_EXCHANGES, "BINANCE-FUTURES", "LSE", "TSX", "TSXV", "HKEX", "TSE", "XETRA", "EURONEXT",
+  ...PERP_EXCHANGES, ...US_EXCHANGES, "BINANCE-FUTURES", "LSE", "TSX", "TSXV", "HKEX", "JPX", "TSE", "XETRA", "EURONEXT",
+  "EPA", "AMS", "BRU", "LIS", "SWX", "BIT", "VIE",
 ]);
 
 /** `ETHUSDT:BINANCE` as its symbol and its exchange, when the tail really is an exchange code. */
@@ -87,8 +99,12 @@ function hyperliquidCoin(symbol: string): string {
   return symbol;
 }
 
-/** Yahoo spells share classes with a dash: `BRK.B` is `BRK-B`. */
+/**
+ * Yahoo spells share classes with a dash (`BRK.B` is `BRK-B`), but a venue it suffixes with a letter
+ * (`7203.T`, `VOD.L`) already ends in one, and turning that into a dash asked for a share called `7203-T`.
+ */
 function yahooSymbol(symbol: string): string {
+  if (Object.values(YAHOO_EXCHANGE_SUFFIX).some((suffix) => symbol.toUpperCase().endsWith(suffix))) return symbol;
   return symbol.replace(/\.([A-Z])$/, "-$1");
 }
 
@@ -118,6 +134,12 @@ export function targetOf(ticker: string, exchange?: string | null): Target | nul
   }
   if (US_EXCHANGES.has(code)) {
     return { venue: "yahoo", symbol: yahooSymbol(name), exchange: code, requested };
+  }
+  const suffix = YAHOO_EXCHANGE_SUFFIX[code];
+  if (suffix) {
+    // A ticker that already names the venue (`0700.HK`) is left as it is.
+    const symbol = name.includes(".") ? name : `${yahooSymbol(name)}${suffix}`;
+    return { venue: "yahoo", symbol, exchange: code, requested };
   }
 
   const pair = DASH_PAIR.exec(name);
