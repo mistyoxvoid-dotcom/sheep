@@ -45,6 +45,8 @@ export function normalizeHistoryResult(
     ...(session ? { session } : {}),
     ...(nonPositiveCloseDates ? { nonPositiveCloseDates } : {}),
     ...(typeof result.sourceKey === "string" && /^(provider|broker):[^\r\n\0]+$/.test(result.sourceKey) ? { sourceKey: result.sourceKey } : {}),
+    // The router names the source it answered from; a window read keeps that name, as a range read does.
+    ...(typeof result.sourceName === "string" && result.sourceName.trim() ? { sourceName: result.sourceName } : {}),
     ...(isHistoryCoverageDate(result.coverageStart) ? { coverageStart: result.coverageStart } : {}),
     ...(isHistoryCoverageDate(result.coverageStart) && historyCoverageNoteText(result.coverageNote)
       ? { coverageNote: historyCoverageNoteText(result.coverageNote) } : {}),

@@ -3,7 +3,7 @@ import { brailleChart, brailleSparkline, formatSigned } from "../braille.ts";
 import { buildBasis, contractFor, spotTargetFor } from "../basis.ts";
 import { annualizedPercent, dailyPercent } from "../funding.ts";
 import { parseFeed } from "../news.ts";
-import { daysForRange } from "../provider.ts";
+import { daysForRange, resampleDailyBars } from "../provider.ts";
 import { targetOf, VENUE_NAMES } from "../symbols.ts";
 import { yahooRangeFor } from "../venues/yahoo.ts";
 import { pagedDailyKlines } from "../venues/binance-klines.ts";
@@ -187,6 +187,37 @@ describe("Binance daily bars", () => {
     const bars = await readBars(700, 3000, asked);
     expect(bars.length).toBe(700);
     expect(asked.length).toBe(1);
+  });
+});
+
+describe("window bars", () => {
+  const point = (date: string, close: number) => ({ date: new Date(date), close, priceVenue: "Test" });
+
+  test("daily bars come back as they were", () => {
+    const bars = [point("2026-11-02T00:00:00Z", 1), point("2026-11-03T00:00:00Z", 2)];
+    expect(resampleDailyBars(bars, "1d")).toEqual(bars);
+  });
+
+  test("a week is dated by its Monday and closes on its last session", () => {
+    const bars = [
+      point("2026-11-02T00:00:00Z", 10), // Mon
+      point("2026-11-04T00:00:00Z", 12), // Wed
+      point("2026-11-06T00:00:00Z", 15), // Fri
+      point("2026-11-09T00:00:00Z", 20), // next Mon
+    ];
+    const weekly = resampleDailyBars(bars, "1wk");
+    expect(weekly).toHaveLength(2);
+    expect(weekly[0]!.date.toISOString()).toBe("2026-11-02T00:00:00.000Z");
+    expect(weekly[0]!.close).toBe(15);
+    expect(weekly[1]!.close).toBe(20);
+  });
+
+  test("a month is dated by its first and closes on its last session", () => {
+    const bars = [point("2026-10-29T00:00:00Z", 1), point("2026-10-31T00:00:00Z", 2), point("2026-11-02T00:00:00Z", 3)];
+    const monthly = resampleDailyBars(bars, "1mo");
+    expect(monthly).toHaveLength(2);
+    expect(monthly[0]!.date.toISOString()).toBe("2026-10-01T00:00:00.000Z");
+    expect(monthly[0]!.close).toBe(2);
   });
 });
 

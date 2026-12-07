@@ -78,6 +78,38 @@ async function readBars(target: Target, days: number): Promise<Array<{ start: nu
  */
 export const ALL_HISTORY_DAYS = 20_000;
 
+const DAY_MS = 86_400_000;
+
+/** The bar sizes a dated window (`--from`, `--to`, `--interval`) is read in. */
+const WINDOW_BAR_SIZES: Readonly<Record<string, "1d" | "1wk" | "1mo">> = {
+  "1d": "1d", daily: "1d",
+  "1wk": "1wk", weekly: "1wk",
+  "1mo": "1mo", monthly: "1mo",
+};
+
+/** The day a week or month bar is dated by: its Monday, or the first of its month. */
+function periodStart(time: number, size: "1wk" | "1mo"): number {
+  const day = new Date(time);
+  if (size === "1mo") return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), 1);
+  const sinceMonday = (day.getUTCDay() + 6) % 7;
+  return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() - sinceMonday);
+}
+
+/**
+ * Daily bars folded into the bar size asked for: a week's or month's bar is dated by its first day and
+ * closes on its last session's close.
+ */
+export function resampleDailyBars(points: readonly PricePoint[], size: "1d" | "1wk" | "1mo"): PricePoint[] {
+  if (size === "1d") return [...points];
+  // Oldest first, so each later bar of a period replaces the close of the one before it.
+  const byPeriod = new Map<number, PricePoint>();
+  for (const point of points) {
+    const start = periodStart(new Date(point.date).getTime(), size);
+    byPeriod.set(start, { ...point, date: new Date(start) });
+  }
+  return [...byPeriod.entries()].sort(([left], [right]) => left - right).map(([, point]) => point);
+}
+
 /** How many daily bars a chart range asks for. */
 export function daysForRange(range: TimeRange): number {
   const text = String(range).toLowerCase();
@@ -206,6 +238,29 @@ export function createIndependentProvider(): AssetDataProvider {
       }));
       historyCache.set(key, { at: Date.now(), value: points });
       return points;
+    },
+
+    /**
+     * The bars a dated window holds, which a chart and `history --from` ask for: the ranges above are spans
+     * back from now, so this reads back as far as the window's start and keeps only the bars inside it.
+     */
+    async getDetailedPriceHistoryWithMetadata(
+      ticker: string, exchange: string, startDate: Date, endDate: Date, barSize: string,
+    ): Promise<{ points: PricePoint[]; resolution: "1d" | "1wk" | "1mo"; sourceName: string }> {
+      const target = targetOf(ticker, exchange);
+      const size = WINDOW_BAR_SIZES[barSize];
+      if (!size) {
+        throw new Error(`No ${barSize} bars for ${ticker}: this source serves daily, weekly and monthly bars`);
+      }
+      if (!target) return { points: [], resolution: size, sourceName: PROVIDER_NAME };
+      // Nightly bars reach back from now, so a window that opened years ago asks for all the years since.
+      const days = Math.max(2, Math.ceil((Date.now() - startDate.getTime()) / DAY_MS) + 7);
+      const from = startDate.getTime();
+      const to = endDate.getTime();
+      const points: PricePoint[] = (await readBars(target, days))
+        .filter((bar) => bar.start >= from && bar.start <= to)
+        .map((bar) => ({ date: new Date(bar.start), close: bar.close, priceVenue: VENUE_NAMES[target.venue] }));
+      return { points: resampleDailyBars(points, size), resolution: size, sourceName: PROVIDER_NAME };
     },
 
     async getExchangeRate(fromCurrency: string): Promise<number> {
