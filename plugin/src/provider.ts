@@ -1,11 +1,11 @@
 import type { AssetDataProvider } from "gloomberb/types/data-provider";
-import type { PricePoint, Quote, TickerFinancials } from "gloomberb/types/financials";
+import type { CorporateActionsData, PricePoint, Quote, TickerFinancials } from "gloomberb/types/financials";
 import type { InstrumentSearchResult } from "gloomberb/types/instrument";
 import type { TimeRange } from "gloomberb/time-series";
-import { binanceFuturesBars, binanceFuturesQuote } from "./venues/binance-futures.ts";
-import { binanceSpotBars, binanceSpotQuote, type VenueQuote } from "./venues/binance-spot.ts";
-import { hyperliquidDailyBars, hyperliquidQuote } from "./venues/hyperliquid.ts";
-import { yahooDailyBars, yahooFxRate, yahooQuote, yahooSearch } from "./venues/yahoo.ts";
+import { binanceFuturesBars, binanceFuturesBarsFor, binanceFuturesQuote } from "./venues/binance-futures.ts";
+import { binanceSpotBars, binanceSpotBarsFor, binanceSpotQuote, type VenueQuote } from "./venues/binance-spot.ts";
+import { hyperliquidCandles, hyperliquidDailyBars, hyperliquidQuote } from "./venues/hyperliquid.ts";
+import { yahooBarsFor, yahooCorporateActions, yahooDailyBars, yahooFxRate, yahooQuote, yahooSearch } from "./venues/yahoo.ts";
 import { targetOf, VENUE_NAMES, type Target } from "./symbols.ts";
 
 /** The provider id a quote reports, and the source id the router routes on. */
@@ -73,12 +73,51 @@ async function readBars(target: Target, days: number): Promise<Array<{ start: nu
 }
 
 /**
+ * Intraday bars of one size covering `days` back from now, oldest first, from whichever venue prices it.
+ *
+ * A 45-minute bar exists on no venue, so it is three 15-minute bars folded together; every other size is
+ * asked for as it is. The venues cap how deep one answer goes, so a long range at a fine size comes back
+ * shorter rather than empty.
+ */
+async function readIntradayBars(target: Target, resolution: string, days: number): Promise<Array<{ start: number; close: number }>> {
+  const step = INTRADAY_MS[resolution];
+  if (step === undefined) throw new Error(`No ${resolution} bars for ${target.symbol}: this source serves 1m to 1h, and daily`);
+  const fused = resolution === "45m";
+  const size = fused ? "15m" : resolution;
+  const wanted = Math.min(Math.max(Math.ceil((days * DAY_MS) / step) * (fused ? 3 : 1), 2), 5000);
+  switch (target.venue) {
+    case "binance-spot": return await binanceSpotBarsFor(target.symbol, size, wanted);
+    case "binance-futures": return await binanceFuturesBarsFor(target.symbol, size, wanted);
+    case "hyperliquid": {
+      const bars = await hyperliquidCandles(target.symbol, size, days * DAY_MS);
+      return fused ? fuseBars(bars, step) : bars;
+    }
+    case "yahoo": {
+      const bars = await yahooBarsFor(target.symbol, size as "1m" | "5m" | "15m" | "30m" | "1h", days);
+      const rows = bars.map((bar) => ({ start: bar.start, close: bar.close }));
+      return fused ? fuseBars(rows, step) : rows;
+    }
+  }
+}
+
+/** One venue bar as the host's price point. */
+function pointOf(bar: { start: number; close: number }, target: Target): PricePoint {
+  return { date: new Date(bar.start), close: bar.close, priceVenue: VENUE_NAMES[target.venue] };
+}
+
+/**
  * A range with no end: every bar the source keeps. Venues clamp it to the history they have, so this only
  * has to be longer than any of them (Yahoo's SPY history starts in 1993).
  */
 export const ALL_HISTORY_DAYS = 20_000;
 
 const DAY_MS = 86_400_000;
+
+/** The bar sizes a chart can draw: intraday from the venues' candles, longer from the daily series. */
+type ChartSize = "1m" | "5m" | "15m" | "30m" | "45m" | "1h" | "1d" | "1wk" | "1mo";
+
+/** The ranges a chart of the session's own hours, in the bar size that shows them. */
+const INTRADAY_RANGE: Readonly<Record<string, ChartSize>> = { "1D": "5m", "5D": "5m", "1W": "1h" };
 
 /** The bar sizes a dated window (`--from`, `--to`, `--interval`) is read in. */
 const WINDOW_BAR_SIZES: Readonly<Record<string, "1d" | "1wk" | "1mo">> = {
@@ -93,6 +132,31 @@ function periodStart(time: number, size: "1wk" | "1mo"): number {
   if (size === "1mo") return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), 1);
   const sinceMonday = (day.getUTCDay() + 6) % 7;
   return Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() - sinceMonday);
+}
+
+/** How long one bar of each intraday size lasts, in milliseconds. */
+const INTRADAY_MS: Readonly<Record<string, number>> = {
+  "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "45m": 2_700_000, "1h": 3_600_000,
+};
+
+/** The intraday bar sizes a chart can ask for, with the longest range each one reaches on these venues. */
+const CHART_SUPPORT = [
+  { resolution: "1m", maxRange: "1W" },
+  { resolution: "5m", maxRange: "1M" },
+  { resolution: "15m", maxRange: "1M" },
+  { resolution: "30m", maxRange: "1M" },
+  { resolution: "45m", maxRange: "1M" },
+  { resolution: "1h", maxRange: "1Y" },
+  { resolution: "1d", maxRange: "ALL" },
+  { resolution: "1wk", maxRange: "ALL" },
+  { resolution: "1mo", maxRange: "ALL" },
+] as const;
+
+/** Bars folded from three of their own into one: 45 minutes is three 15-minute bars. */
+function fuseBars(bars: ReadonlyArray<{ start: number; close: number }>, step: number): Array<{ start: number; close: number }> {
+  const byStart = new Map<number, number>();
+  for (const bar of bars) byStart.set(Math.floor(bar.start / step) * step, bar.close);
+  return [...byStart.entries()].sort(([left], [right]) => left - right).map(([start, close]) => ({ start, close }));
 }
 
 /**
@@ -227,17 +291,77 @@ export function createIndependentProvider(): AssetDataProvider {
       }
       if (!target) return [];
       const days = daysForRange(range);
-      const key = `${cacheKey(target)}:${days}`;
+      // A day or a week is a chart of that day's or week's hours, not of its closes.
+      const intraday = INTRADAY_RANGE[String(range).toUpperCase()];
+      const key = `${cacheKey(target)}:${intraday ?? days}`;
       const hit = historyCache.get(key);
       if (hit && Date.now() - hit.at < HISTORY_TTL_MS) return hit.value;
-      const bars = await readBars(target, days);
+      const bars = intraday ? await readIntradayBars(target, intraday, days) : await readBars(target, days);
       const points: PricePoint[] = bars.map((bar) => ({
         date: new Date(bar.start),
         close: bar.close,
         priceVenue: VENUE_NAMES[target.venue],
       }));
-      historyCache.set(key, { at: Date.now(), value: points });
+      // An empty read is cached only as long as the next one: a venue's blip is not "this symbol has no bars".
+      if (points.length > 0) historyCache.set(key, { at: Date.now(), value: points });
       return points;
+    },
+
+    /**
+     * The bars a chart asks for at the size it is drawn in: daily, weekly and monthly from the daily series, and
+     * 1m to 1h from the venue's own intraday candles.
+     */
+    async getPriceHistoryForResolutionWithMetadata(
+      ticker: string, exchange: string, range: TimeRange, resolution: ChartSize,
+    ): Promise<{ points: PricePoint[]; resolution: ChartSize; sourceName: string }> {
+      const target = targetOf(ticker, exchange);
+      if (!target) return { points: [], resolution, sourceName: PROVIDER_NAME };
+      const days = daysForRange(range);
+      if (resolution === "1d" || resolution === "1wk" || resolution === "1mo") {
+        const bars = await readBars(target, days);
+        return { points: resampleDailyBars(bars.map((bar) => pointOf(bar, target)), resolution), resolution, sourceName: PROVIDER_NAME };
+      }
+      const bars = await readIntradayBars(target, resolution, days);
+      return { points: bars.map((bar) => pointOf(bar, target)), resolution, sourceName: PROVIDER_NAME };
+    },
+
+    /** The bar sizes this source charts, and how far back each one reaches. */
+    getChartResolutionSupport(): ReadonlyArray<{ resolution: ChartSize; maxRange: TimeRange }> {
+      return CHART_SUPPORT;
+    },
+
+    /**
+     * A listing's splits and dividends, which Yahoo publishes beside its bars. Contracts and pairs have no
+     * shares to split: their answer is empty and says so.
+     */
+    async getCorporateActions(ticker: string, exchange?: string): Promise<CorporateActionsData> {
+      const target = targetOf(ticker, exchange);
+      const none: CorporateActionsData = {
+        providerId: PROVIDER_ID,
+        symbol: ticker,
+        dividends: [],
+        splits: [],
+        earnings: [],
+        coverage: { dividends: "unavailable", splits: "unavailable", earnings: "unavailable" },
+      };
+      if (!target || target.venue !== "yahoo") return none;
+      const actions = await yahooCorporateActions(target.symbol);
+      return {
+        providerId: PROVIDER_ID,
+        fetchedAt: new Date().toISOString(),
+        symbol: ticker,
+        ...(target.exchange ? { exchange: target.exchange } : {}),
+        dividends: actions.dividends,
+        splits: actions.splits.map((row) => ({
+          date: row.date,
+          ratio: row.ratio,
+          fromFactor: row.denominator,
+          toFactor: row.numerator,
+          description: `${row.numerator}-for-${row.denominator}`,
+        })),
+        earnings: [],
+        coverage: { dividends: "available", splits: "available", earnings: "unavailable" },
+      };
     },
 
     /**

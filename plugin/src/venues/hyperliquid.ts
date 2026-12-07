@@ -106,8 +106,8 @@ export async function hyperliquidFunding(coin: string): Promise<HlFunding> {
 
 const DAY_MS = 86_400_000;
 
-/** Candles of one interval covering `span` back from now, oldest first. */
-async function hyperliquidCandles(coin: string, interval: "1h" | "1d", span: number): Promise<Array<{ start: number; close: number }>> {
+/** Candles of one interval (`1m`, `5m`, `15m`, `30m`, `1h`, `1d`) covering `span` back from now, oldest first. */
+export async function hyperliquidCandles(coin: string, interval: string, span: number): Promise<Array<{ start: number; close: number }>> {
   const endTime = Date.now();
   const rows = await postJson<HlCandle[]>(HL_INFO, {
     type: "candleSnapshot",

@@ -34,10 +34,16 @@ interface ChartMeta {
   currentTradingPeriod?: { pre?: TradingPeriod; regular?: TradingPeriod; post?: TradingPeriod };
 }
 
+interface ChartEvents {
+  splits?: Record<string, { date?: number; numerator?: number; denominator?: number; splitRatio?: string }>;
+  dividends?: Record<string, { date?: number; amount?: number }>;
+}
+
 interface ChartResult {
   meta: ChartMeta;
   timestamp?: number[];
   indicators?: { quote?: Array<{ close?: Array<number | null>; open?: Array<number | null> }> };
+  events?: ChartEvents;
 }
 
 interface ChartResponse {
@@ -253,6 +259,25 @@ export async function yahooIntradayBars(symbol: string, range: "1d" | "5d" = "1d
   return barsOf(chart);
 }
 
+/**
+ * The range Yahoo serves each intraday interval over: a minute is capped at a week, five to thirty minutes at
+ * sixty days, an hour at two years. Asking past the cap comes back empty rather than shorter.
+ */
+const YAHOO_INTRADAY_RANGES: Readonly<Record<string, { interval: string; ranges: ReadonlyArray<readonly [days: number, range: string]> }>> = {
+  "1m": { interval: "1m", ranges: [[7, "5d"]] },
+  "5m": { interval: "5m", ranges: [[7, "5d"], [31, "1mo"], [60, "3mo"]] },
+  "15m": { interval: "15m", ranges: [[7, "5d"], [31, "1mo"], [60, "3mo"]] },
+  "30m": { interval: "30m", ranges: [[7, "5d"], [31, "1mo"], [60, "3mo"]] },
+  "1h": { interval: "60m", ranges: [[7, "5d"], [31, "1mo"], [92, "3mo"], [183, "6mo"], [365, "1y"], [730, "2y"]] },
+};
+
+/** Intraday bars of one size, oldest first, as deep as the venue will answer that size. */
+export async function yahooBarsFor(symbol: string, size: "1m" | "5m" | "15m" | "30m" | "1h", days: number): Promise<YahooBar[]> {
+  const spec = YAHOO_INTRADAY_RANGES[size]!;
+  const range = spec.ranges.find(([covers]) => days <= covers)?.[1] ?? spec.ranges.at(-1)![1];
+  return barsOf(await readChart(symbol, range, spec.interval, true));
+}
+
 function barsOf(chart: ChartResult): YahooBar[] {
   const stamps = chart.timestamp ?? [];
   const quote = chart.indicators?.quote?.[0] ?? {};
@@ -271,6 +296,38 @@ function barsOf(chart: ChartResult): YahooBar[] {
     });
   }
   return bars;
+}
+
+/** The splits and dividends a listing's chart carries, as dates and terms. */
+export interface YahooCorporateActions {
+  splits: Array<{ date: string; ratio: number; numerator: number; denominator: number }>;
+  dividends: Array<{ exDate: string; amount: number }>;
+}
+
+/** An epoch second as a calendar day (UTC), which is how the host dates its actions. */
+function dayOf(epoch: number | undefined): string | null {
+  return epoch === undefined ? null : new Date(epoch * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * A listing's splits and dividends, read from the chart's own `events`: the venue publishes them beside the
+ * bars, and asking for `events=div,splits` has always been part of every chart request already.
+ */
+export async function yahooCorporateActions(symbol: string): Promise<YahooCorporateActions> {
+  const chart = await readChart(symbol, "10y", "1d", false);
+  const splits = Object.values(chart.events?.splits ?? {}).flatMap((row) => {
+    const date = dayOf(row.date);
+    const numerator = num(row.numerator);
+    const denominator = num(row.denominator);
+    if (!date || numerator === null || denominator === null || denominator === 0) return [];
+    return [{ date, ratio: numerator / denominator, numerator, denominator }];
+  }).sort((left, right) => left.date.localeCompare(right.date));
+  const dividends = Object.values(chart.events?.dividends ?? {}).flatMap((row) => {
+    const exDate = dayOf(row.date);
+    const amount = num(row.amount);
+    return !exDate || amount === null || amount <= 0 ? [] : [{ exDate, amount }];
+  }).sort((left, right) => left.exDate.localeCompare(right.exDate));
+  return { splits, dividends };
 }
 
 /** The currency a pair is quoted in, for `getExchangeRate`. */

@@ -6,7 +6,7 @@ import { parseFeed } from "../news.ts";
 import { daysForRange, resampleDailyBars } from "../provider.ts";
 import { targetOf, VENUE_NAMES } from "../symbols.ts";
 import { yahooRangeFor } from "../venues/yahoo.ts";
-import { pagedDailyKlines } from "../venues/binance-klines.ts";
+import { pagedKlines } from "../venues/binance-klines.ts";
 
 describe("braille chart", () => {
   test("draws one line per requested row", () => {
@@ -165,7 +165,7 @@ describe("Binance daily bars", () => {
       return { ok: true, status: 200, json: async () => upto.slice(-limit) } as unknown as Response;
     }) as typeof fetch;
     try {
-      return await pagedDailyKlines("https://venue.test/klines", "BTCUSDT", requested, 1000);
+      return await pagedKlines("https://venue.test/klines", "BTCUSDT", requested, 1000);
     } finally {
       globalThis.fetch = original;
     }

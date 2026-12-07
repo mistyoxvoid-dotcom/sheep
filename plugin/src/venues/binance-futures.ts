@@ -1,7 +1,7 @@
 import { fetchJson, num, percentOf } from "../http.ts";
 import type { Target } from "../symbols.ts";
 import type { VenueQuote } from "./binance-spot.ts";
-import { pagedDailyKlines, type DailyBar } from "./binance-klines.ts";
+import { pagedKlines, type DailyBar } from "./binance-klines.ts";
 
 const FUTURES_BASE = "https://fapi.binance.com";
 
@@ -88,7 +88,12 @@ const KLINE_PAGE = 1500;
 
 /** Daily bars, oldest first; the last bar is the in-progress UTC day. */
 export async function binanceFuturesBars(symbol: string, limit: number): Promise<DailyBar[]> {
-  return await pagedDailyKlines(`${FUTURES_BASE}/fapi/v1/klines`, symbol, limit, KLINE_PAGE);
+  return await pagedKlines(`${FUTURES_BASE}/fapi/v1/klines`, symbol, limit, KLINE_PAGE);
+}
+
+/** Bars of one intraday interval (`1m`, `5m`, `15m`, `30m`, `1h`), oldest first. */
+export async function binanceFuturesBarsFor(symbol: string, interval: string, limit: number): Promise<DailyBar[]> {
+  return await pagedKlines(`${FUTURES_BASE}/fapi/v1/klines`, symbol, limit, KLINE_PAGE, interval);
 }
 
 export interface FundingSnapshot {

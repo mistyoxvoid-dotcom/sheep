@@ -563,8 +563,11 @@ function resolveReadFreshness({ declared, signals, observations, now }: Freshnes
     || (declared.oldestAnyDay === true && declared.oldest != null && isoTime(oldestTime).slice(0, 10) < isoTime(asOf).slice(0, 10)));
   return {
     // A declared null source says the data has no name to give, which is left out rather than called Gloom Cloud.
+    // Nor is the default service named by a report that observed nothing (a source carrying none of these
+    // figures): there is no reading of its own to credit.
     source: declared.source === null ? ""
-      : declared.source?.trim() || (sources.length ? [...new Set(sources.map(({ source }) => source))].join(", ") : DEFAULT_REPORT_SOURCE),
+      : declared.source?.trim() || (sources.length ? [...new Set(sources.map(({ source }) => source))].join(", ")
+        : asOf ? DEFAULT_REPORT_SOURCE : ""),
     asOf: released ? isoTime(released) : asOf ? isoTime(asOf) : null,
     ...(released && asOf ? { referencePeriod: isoTime(asOf) } : {}),
     ...(namesOldest ? {

@@ -17,19 +17,22 @@ export interface DailyBar {
 const MAX_BARS = 5000;
 
 /**
- * Daily bars from a Binance klines endpoint, oldest first.
+ * Bars from a Binance klines endpoint, oldest first, at the interval asked for (`1d` unless a chart wants
+ * finer bars).
  *
- * One response carries at most `pageSize` bars (1000 spot, 1500 USD-M), under three years of candles, so a
+ * One response carries at most `pageSize` bars (1000 spot, 1500 USD-M), under three years of daily candles, so a
  * longer range walks backwards: each page asks for the bars ending just before the oldest one already read.
  * Without that walk every 5Y and ALL chart stopped at the first page.
  */
-export async function pagedDailyKlines(url: string, symbol: string, limit: number, pageSize: number): Promise<DailyBar[]> {
+export async function pagedKlines(
+  url: string, symbol: string, limit: number, pageSize: number, interval = "1d",
+): Promise<DailyBar[]> {
   const wanted = Math.min(Math.max(limit, 2), MAX_BARS);
   const rows: RawKline[] = [];
   let before: number | null = null;
   while (rows.length < wanted) {
     const take = Math.min(pageSize, wanted - rows.length);
-    const query: string = `symbol=${encodeURIComponent(symbol)}&interval=1d&limit=${take}`
+    const query: string = `symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${take}`
       + (before === null ? "" : `&endTime=${before}`);
     const page: RawKline[] = await fetchJson<RawKline[]>(`${url}?${query}`);
     if (page.length === 0) break;

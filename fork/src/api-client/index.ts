@@ -694,7 +694,9 @@ class GloomApiClient {
    */
   recentSession(maxAgeMs: number): { user: AuthUser | null } | undefined {
     if (!this.sessionChecked || this.sessionCheckedAt === null || this.sessionTransitions > 0 || this.sessionRequest || this.socketUnverifiedUser) return undefined;
-    if (Date.now() - this.sessionCheckedAt > maxAgeMs) return undefined;
+    // A check exactly as old as the window is old: "within" excludes the boundary, so a caller asking for 0
+    // always asks again, even in the millisecond the last check landed.
+    if (Date.now() - this.sessionCheckedAt >= maxAgeMs) return undefined;
     return { user: this.currentUser };
   }
 

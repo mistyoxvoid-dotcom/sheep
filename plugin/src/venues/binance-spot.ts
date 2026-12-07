@@ -1,6 +1,6 @@
 import { fetchJson, num, percentOf } from "../http.ts";
 import type { Target } from "../symbols.ts";
-import { pagedDailyKlines, type DailyBar } from "./binance-klines.ts";
+import { pagedKlines, type DailyBar } from "./binance-klines.ts";
 
 /** A price as one venue reports it, before it becomes a host quote. */
 export interface VenueQuote {
@@ -87,7 +87,12 @@ const KLINE_PAGE = 1000;
 
 /** Daily bars, oldest first; the last bar is the in-progress UTC day. */
 export async function binanceSpotBars(symbol: string, limit: number): Promise<DailyBar[]> {
-  return await pagedDailyKlines(`${SPOT_BASE}/api/v3/klines`, symbol, limit, KLINE_PAGE);
+  return await pagedKlines(`${SPOT_BASE}/api/v3/klines`, symbol, limit, KLINE_PAGE);
+}
+
+/** Bars of one intraday interval (`1m`, `5m`, `15m`, `30m`, `1h`), oldest first. */
+export async function binanceSpotBarsFor(symbol: string, interval: string, limit: number): Promise<DailyBar[]> {
+  return await pagedKlines(`${SPOT_BASE}/api/v3/klines`, symbol, limit, KLINE_PAGE, interval);
 }
 
 /** The settled daily close before the current UTC day, which is a true daily baseline. */
