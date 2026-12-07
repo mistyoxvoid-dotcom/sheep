@@ -1,0 +1,272 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+import { parseCliGlobalArgs } from "./options";
+import { inferCliErrorOptions } from "./errors";
+import { cliPlainEnabled, plainByDefault, setCliColorEnabledOverride, setCliPlainOverride, setCliWidthOverride } from "../utils/cli-output";
+import { dateOptionError, isoDateOption, readCalendarDate } from "../utils/calendar-date";
+import { COUNTRY_FILTER_HINT, ecoFunctionCommand, parseEcoArgument } from "../plugins/builtin/macro/econ/calendar-model";
+import { priorWithPeriod, withFedUpperBound } from "../plugins/builtin/macro/econ/figures";
+import { resolveFredMapping } from "../plugins/builtin/macro/econ/fred-series-map";
+import { econCalendarColumns } from "../plugins/builtin/macro/econ/columns";
+import type { EconEvent } from "../plugins/builtin/macro/econ/types";
+
+describe("--decimal", () => {
+  test("names a CSV's decimal mark for one run, and is refused without --csv", () => {
+    expect(parseCliGlobalArgs(["fn", "RV", "V", "--csv", "--decimal", "comma"]).options.decimal).toBe("comma");
+    expect(parseCliGlobalArgs(["quote", "V", "--csv", "--decimal=dot"]).options.decimal).toBe("dot");
+    expect(parseCliGlobalArgs(["fn", "RV", "V", "--csv", "--decimal", "comma"]).args).toEqual(["fn", "RV", "V"]);
+    expect(() => parseCliGlobalArgs(["quote", "V", "--csv", "--decimal", "semicolon"])).toThrow("--decimal takes comma or dot");
+    // Text and JSON keep the dot: the flag says what it is for rather than doing nothing.
+    expect(() => parseCliGlobalArgs(["quote", "V", "--decimal", "comma"])).toThrow("--decimal sets the decimal mark of a CSV export: add --csv");
+    expect(() => parseCliGlobalArgs(["quote", "V", "--json", "--decimal", "comma"])).toThrow("add --csv");
+  });
+});
+
+describe("parseCliGlobalArgs", () => {
+  test("extracts global output and execution flags anywhere before --", () => {
+    const parsed = parseCliGlobalArgs([
+      "quote",
+      "--json",
+      "AAPL",
+      "--limit",
+      "2",
+      "--refresh",
+      "--dry-run",
+      "--yes",
+      "--no-color",
+    ]);
+
+    expect(parsed.args).toEqual(["quote", "AAPL"]);
+    expect(parsed.options).toMatchObject({
+      format: "json",
+      limit: 2,
+      refresh: true,
+      dryRun: true,
+      yes: true,
+      color: false,
+    });
+  });
+
+  test("--plain and --no-plain decide plain output either way, the last one wins, and with neither NO_COLOR or a pipe does", async () => {
+    expect(parseCliGlobalArgs(["econ"]).options.plain).toBeNull();
+    expect(parseCliGlobalArgs(["econ", "--plain"]).options.plain).toBe(true);
+    expect(parseCliGlobalArgs(["--no-plain", "econ"]).options.plain).toBe(false);
+    expect(parseCliGlobalArgs(["econ", "--no-plain", "--plain"]).options.plain).toBe(true);
+    expect(parseCliGlobalArgs(["notes", "set", "AAPL", "--", "--plain"]).options.plain).toBeNull();
+    // An error printed before the arguments parse reads them the same way.
+    expect(inferCliErrorOptions(["econ", "--no-plain", "--limit", "x"]).plain).toBe(false);
+    expect(inferCliErrorOptions(["econ", "--plain"]).plain).toBe(true);
+
+    // NO_COLOR with a value turns it on; an empty one is the same as unset.
+    const terminal = { isTTY: true };
+    expect(plainByDefault({}, terminal)).toBe(false);
+    expect(plainByDefault({ NO_COLOR: "" }, terminal)).toBe(false);
+    expect(plainByDefault({ NO_COLOR: "1" }, terminal)).toBe(true);
+    expect(plainByDefault({ NO_COLOR: "true" }, terminal)).toBe(true);
+    expect(plainByDefault({}, { isTTY: false })).toBe(true);
+
+    // A pipe turns it on in the entry; --no-plain turns it back off, and no flag keeps the entry's choice.
+    const { dispatchCli } = await import("./index");
+    try {
+      setCliPlainOverride(plainByDefault({}, { isTTY: false }));
+      await dispatchCli([]);
+      expect(cliPlainEnabled()).toBe(true);
+      await dispatchCli(["--no-plain"]);
+      expect(cliPlainEnabled()).toBe(false);
+      await dispatchCli(["--plain"]);
+      expect(cliPlainEnabled()).toBe(true);
+    } finally {
+      setCliPlainOverride(null);
+      setCliColorEnabledOverride(null);
+      setCliWidthOverride(null);
+    }
+  });
+
+  test("takes help flags out of the arguments so a command never reads them as input", () => {
+    const parsed = parseCliGlobalArgs(["notes", "set", "-h", "AAPL", "--help"]);
+    expect(parsed.args).toEqual(["notes", "set", "AAPL"]);
+    expect(parsed.help).toBe(true);
+  });
+
+  test("leaves arguments after -- untouched", () => {
+    const parsed = parseCliGlobalArgs(["ai", "ask", "--", "--json", "--help"]);
+    expect(parsed.args).toEqual(["ai", "ask", "--json", "--help"]);
+    expect(parsed.options.format).toBe("text");
+    expect(parsed.help).toBe(false);
+  });
+
+  test("takes --width as a column count for every command except shot, whose --width is pixels", () => {
+    expect(parseCliGlobalArgs(["quote", "AAPL", "TSLA", "--width", "80"])).toMatchObject({ args: ["quote", "AAPL", "TSLA"], options: { width: 80 } });
+    expect(parseCliGlobalArgs(["fn", "WEI", "--width=72"]).options.width).toBe(72);
+    expect(parseCliGlobalArgs(["--width", "60", "indices"])).toMatchObject({ args: ["indices"], options: { width: 60 } });
+    expect(parseCliGlobalArgs(["quote", "AAPL"]).options.width).toBeUndefined();
+    for (const command of ["shot", "screenshot", "--json shot", "--limit 3 shot"]) {
+      const raw = [...command.split(" "), "HP", "AAPL", "--width", "1600"];
+      const parsed = parseCliGlobalArgs(raw);
+      expect(parsed.options.width).toBeUndefined();
+      expect(parsed.args).toContain("1600");
+    }
+    // Arguments after -- are never options.
+    expect(parseCliGlobalArgs(["notes", "--", "--width", "5"]).args).toEqual(["notes", "--width", "5"]);
+    for (const bad of ["x", "10", "80.5", "-5"]) {
+      expect(() => parseCliGlobalArgs(["quote", "AAPL", "--width", bad])).toThrow("--width must be a whole number of columns");
+    }
+    expect(() => parseCliGlobalArgs(["quote", "AAPL", "--width"])).toThrow("--width must be");
+  });
+
+  test("--output saves any command's export to a UTF-8 file; fn and shot keep their own, and a text report is refused", async () => {
+    // A redirect is UTF-16 in Windows PowerShell 5.1 (`financials MSFT --csv > msft.csv`); --output writes UTF-8 anywhere.
+    expect(parseCliGlobalArgs(["financials", "MSFT", "--csv", "--output", "msft.csv"])).toMatchObject({ args: ["financials", "MSFT"], options: { output: "msft.csv" } });
+    expect(parseCliGlobalArgs(["--out=q.json", "--json", "quote", "SAP"]).options.output).toBe("q.json");
+    for (const command of ["fn RV NVDA", "shot HP AAPL"]) {
+      const parsed = parseCliGlobalArgs([...command.split(" "), "--csv", "--output", "x.csv"]);
+      expect(parsed.options.output).toBeUndefined();
+      expect(parsed.args).toEqual([...command.split(" "), "--output", "x.csv"]);
+    }
+    expect(() => parseCliGlobalArgs(["quote", "NVDA", "--output", "x.txt"])).toThrow("--output writes an export: add --csv, --json or --ndjson");
+    expect(() => parseCliGlobalArgs(["quote", "NVDA", "--csv", "--output"])).toThrow("--output needs a file to write");
+
+    const folder = await mkdtemp(join(tmpdir(), "gloom-output-"));
+    const path = join(folder, "nested", "version.csv");
+    const printed: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => { printed.push(String(chunk)); return true; });
+    try {
+      const { dispatchCli } = await import("./index");
+      await dispatchCli(["version", "--csv", "--output", path]);
+    } finally {
+      write.mockRestore();
+      setCliPlainOverride(null);
+      setCliColorEnabledOverride(null);
+      setCliWidthOverride(null);
+    }
+    // The rows are the file's, not stdout's, which says where they went.
+    const bytes = await readFile(path);
+    expect(bytes.subarray(0, 2).toString("hex")).not.toBe("fffe");
+    expect(bytes.toString("utf8")).toStartWith("version,bun,platform,arch,dataDir,export_notes\n");
+    expect(printed.join("")).toBe(`Saved ${path}\n`);
+    await rm(folder, { recursive: true, force: true });
+  });
+
+  test("takes --tail like --limit, and rejects bad counts or both together", () => {
+    expect(parseCliGlobalArgs(["history", "ZAR=X", "--tail", "2"]).options).toMatchObject({ tail: 2 });
+    expect(parseCliGlobalArgs(["history", "ZAR=X", "--tail=5"]).options.limit).toBeUndefined();
+    expect(() => parseCliGlobalArgs(["quote", "AAPL", "--limit=0"])).toThrow("--limit");
+    expect(() => parseCliGlobalArgs(["history", "AAPL", "--tail", "x"])).toThrow("--tail must be a positive integer");
+    expect(() => parseCliGlobalArgs(["history", "AAPL", "--tail", "2", "--limit", "2"])).toThrow("not both");
+  });
+});
+
+describe("date options", () => {
+  // `fn GC --date 27/11/2026` was refused with "type --date 2026-11-27 for 27/11/2026", the one date it can be.
+  test("a slashed date is read where one reading is a day of the calendar, and one that could be either is refused naming both", () => {
+    expect(["27/11/2026", "11/27/2026", "27-11-2026", "5/5/2026"].map(readCalendarDate)).toEqual(["2026-11-27", "2026-11-27", "2026-11-27", "2026-05-05"]);
+    expect(isoDateOption("20/11/2026", "from")).toBe("2026-11-20");
+    expect(readCalendarDate("1/11/2026")).toBeNull();
+    expect(readCalendarDate("31/02/2026")).toBeNull();
+    expect(dateOptionError("1/11/2026", "--date")).toContain("1/11/2026 is 1 Nov or 11 Jan; type --date 2026-11-01 for 1 Nov or --date 2026-01-11 for 11 Jan");
+  });
+
+  // `ECO 2026-11-10` was refused as an unknown country: the calendar had no way to a past day.
+  test("ECO takes countries and a day to list from in either order, and a date written wrong is the date's error", () => {
+    expect(parseEcoArgument("US 2026-11-10")).toEqual({ country: "US", from: "2026-11-10" });
+    expect(parseEcoArgument("2026-11-10")).toEqual({ country: null, from: "2026-11-10" });
+    expect(parseEcoArgument("Nov 10 2026 mx,br")).toEqual({ country: "MX,BR", from: "2026-11-10" });
+    expect(parseEcoArgument("uk")).toEqual({ country: "GB", from: "" });
+    expect(parseEcoArgument("2026-11-31")).toMatchObject({ error: expect.stringContaining("a day to list from") });
+    expect(parseEcoArgument("XX 2026-11-10")).toMatchObject({ error: expect.stringContaining('Unknown country "XX"') });
+    // A region with a digit in its name is the region, not a date written wrong (`ECO G7` was refused).
+    expect(parseEcoArgument("G7")).toEqual({ country: "G7", from: "" });
+    expect(parseEcoArgument("US,G7")).toEqual({ country: "US,G7", from: "" });
+    expect(parseEcoArgument("g7 2026-11-10")).toEqual({ country: "G7", from: "2026-11-10" });
+    expect(parseEcoArgument("2026-11-10 US,G7")).toEqual({ country: "US,G7", from: "2026-11-10" });
+    expect(parseEcoArgument("Nov 10 2026 G7")).toEqual({ country: "G7", from: "2026-11-10" });
+    expect(parseEcoArgument("G7 2026-11-31")).toMatchObject({ error: expect.stringContaining("a day to list from") });
+  });
+
+  test("`fn ECO` runs `econ` with the words before its options as --country and --from, high impact unless asked", () => {
+    const run = (line: string) => {
+      const parsed = parseCliGlobalArgs(line.split(" "));
+      const command = ecoFunctionCommand(parsed.args.slice(2), parsed.literalStart - 2);
+      return "error" in command ? command : { args: command.args, literalStart: command.literalStart };
+    };
+    expect(run("fn ECO US 2026-11-10")).toEqual({
+      args: ["econ", "--country", "US", "--from", "2026-11-10", "--impact", "high"], literalStart: 7,
+    });
+    expect(run("fn ECO 2026-11-10 G7 --impact medium").args).toEqual(["econ", "--country", "G7", "--from", "2026-11-10", "--impact", "medium"]);
+    expect(run("fn ECO --country JP").args).toEqual(["econ", "--country", "JP", "--impact", "high"]);
+    expect(run("fn ECO").args).toEqual(["econ", "--impact", "high"]);
+    // Words after `--` are the literal part, never countries, a day or options, and stay last.
+    expect(run("fn ECO US -- 2026-11-10 --impact")).toEqual({
+      args: ["econ", "--country", "US", "--impact", "high", "2026-11-10", "--impact"], literalStart: 5,
+    });
+    expect(run("fn ECO XX")).toEqual({ error: 'Unknown country "XX".', hint: COUNTRY_FILTER_HINT });
+    expect(run("fn ECO 2026-11-31")).toMatchObject({ error: expect.stringContaining("a day to list from") });
+    expect(run("fn ECO 2026-11-31")).not.toHaveProperty("hint");
+  });
+});
+
+describe("economic calendar figures", () => {
+  // Enter on "Inflation Rate MoM" or "PPI MoM" said no history; the Dec 10 CPI y/y prior was September's, unlabelled.
+  test("each name a release goes by reads one history, and a prior from before a skipped month names its period", () => {
+    const series = (title: string, indicatorId?: string) => resolveFredMapping(title, "US", indicatorId)?.seriesId ?? null;
+    for (const [title, id] of [["CPI m/m", "CPIAUCSL"], ["Inflation Rate MoM", "CPIAUCSL"], ["Core Inflation Rate YoY", "CPILFENS"],
+      ["PPI MoM", "PPIFIS"], ["PPI YoY", "PPIFID"], ["Core PPI MoM", "PPIFES"], ["GDP Growth Rate QoQ Adv", "GDPC1"],
+      ["Michigan Consumer Sentiment Prel", "UMCSENT"], ["Non Farm Payrolls", "PAYEMS"]] as const) expect(series(title), title).toBe(id);
+    // Another series of the same family is not taken for it; a title only the id explains is read by the id.
+    expect(series("Inflation Rate MoM NSA")).toBeNull();
+    expect(series("Cleveland Fed CPI MoM")).toBeNull();
+    expect(series("Consumer Prices y/y", "us-core-inflation-rate-yoy")).toBe("CPILFENS");
+    expect(resolveFredMapping("Inflation Rate MoM", "GB")).toBeNull();
+    const row = { prior: "3.7%", referencePeriod: "Nov. 2026" };
+    expect(priorWithPeriod({ ...row, priorReferencePeriod: "Sep 2026" })).toBe("3.7% (Sep)");
+    expect(priorWithPeriod({ ...row, priorReferencePeriod: "2025-12" })).toBe("3.7% (Dec 2025)");
+    expect(priorWithPeriod(row)).toBe("3.7%");
+    // The month right before is what any prior is for, and is not named.
+    expect(priorWithPeriod({ ...row, priorReferencePeriod: "Oct. 2026" })).toBe("3.7%");
+    // The Fed's decision in one form: a range is its upper bound.
+    const fed = { country: "US", event: "Fed Interest Rate Decision", actual: null, forecast: "4.25%", prior: "3.75-4.00%" };
+    expect(withFedUpperBound([fed])[0]).toMatchObject({ forecast: "4.25%", prior: "4.00%" });
+    expect(withFedUpperBound([{ ...fed, country: "GB" }])[0]!.prior).toBe("3.75-4.00%");
+  });
+
+  // The reader's clock column took the room a figure needed at 80 columns; it shows only where every figure stays.
+  test("the calendar shows the reader's clock only where the figures and their widths stay as they are without it", () => {
+    const at = (time: string, event: string, actual: string | null, forecast: string | null, prior: string | null): EconEvent => ({
+      id: `${time}-${event}`, date: new Date(`2026-12-10T${time}:00Z`), time, country: "US", event, actual, forecast, prior, impact: "high",
+      referencePeriod: "Nov. 2026", ...(event.includes("YoY") ? { priorReferencePeriod: "Sep 2026" } : {}),
+    });
+    const events = [
+      at("13:30", "Core Inflation Rate YoY", null, "2.9%", "2.6%"),
+      at("13:30", "Inflation Rate YoY", null, "3.7%", "3.7%"),
+      at("13:30", "Inflation Rate MoM", null, "-0.1%", "0.4%"),
+      at("19:00", "Fed Interest Rate Decision", null, "3.75%", "4.00%"),
+      at("23:50", "BSI Large Manufacturing QoQ", null, null, "-1.0"),
+    ];
+    const figures = (columns: readonly { id: string; width: number }[]) =>
+      columns.filter((column) => ["actual", "forecast", "prior"].includes(column.id)).map(({ id, width }) => `${id}:${width}`);
+    const shownFrom = (impactFilter: "all" | "high") => {
+      const shownAt: number[] = [];
+      for (let width = 80; width <= 130; width += 1) {
+        const base = { width, events, countryFilter: "ALL", impactFilter, flagged: false } as const;
+        const plain = econCalendarColumns({ ...base, readerZone: null }).columns;
+        const clocked = econCalendarColumns({ ...base, readerZone: "Asia/Singapore" }).columns;
+        const label = `${impactFilter} at ${width}`;
+        if (!clocked.some((column) => column.id === "readerTime")) {
+          expect(clocked.map((column) => column.id), label).toEqual(plain.map((column) => column.id));
+          continue;
+        }
+        shownAt.push(width);
+        expect(figures(clocked), label).toEqual(figures(plain));
+        expect(clocked.find((column) => column.id === "event")!.width, label).toBeGreaterThanOrEqual(12);
+      }
+      // From the first width it fits at, at every width past it.
+      expect(shownAt, impactFilter).toEqual(Array.from({ length: 131 - shownAt[0]! }, (_, index) => shownAt[0]! + index));
+      return shownAt[0];
+    };
+    // At 80 columns the figures come first; with an IMPACT column the clock waits for a wider pane than without one.
+    expect(shownFrom("all")).toBeGreaterThan(80);
+    expect(shownFrom("all")).toBeGreaterThan(shownFrom("high")!);
+  });
+});

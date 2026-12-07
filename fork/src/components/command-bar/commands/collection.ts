@@ -1,0 +1,293 @@
+import type { AppState } from "../../../state/app/context";
+import type { TickerRecord } from "../../../types/ticker";
+import {
+  addTickerToPortfolio,
+  isManualPortfolio,
+  removeTickerFromPortfolio,
+} from "../../../portfolio/mutations";
+import {
+  applyCollectionMembershipChange,
+  getCollectionTargetOptions,
+  resolvePreferredCollectionTarget,
+  resolveSoleCollectionTarget,
+  resolveTickerInput,
+} from "../workflow/ops";
+import {
+  getCollectionCommandAction,
+  getCollectionCommandKind,
+  getCollectionCommandVerb,
+  type CollectionCommandId,
+} from "../helpers";
+import type { CommandBarRoute } from "../workflow/types";
+import { AmbiguousCollectionTickerError, resolveCollectionTicker } from "../workflow/collection-ticker";
+import { describeFormerIssuer, describeTickerChange, startTickerChangeLookup, tickerChangeLine } from "../../../tickers/ticker-changes";
+import { addPastedListToWatchlist, pastedSymbolList, refuseTypedChoice } from "./collection-list";
+import { offerPortfolioPosition } from "../../form-modal/position-offer";
+
+type WorkflowDeps = Parameters<typeof resolveTickerInput>[3];
+
+export async function executeCollectionCommandAction(options: {
+  commandId: CollectionCommandId;
+  rawInput?: string;
+  explicitTargetId?: string | null;
+  selectedTicker?: TickerRecord;
+  activeTickerSymbol: string | null;
+  activeCollectionId: string | null;
+  getState: () => AppState;
+  buildWorkflowDeps: () => WorkflowDeps;
+  openModeRoute: (screen: "ticker-search", initialQuery?: string, payload?: Record<string, unknown>) => void;
+  openAddToPortfolioWorkflow: (ticker: TickerRecord, preferredPortfolioId?: string | null) => void;
+  /** Join the named collection without the position form. */
+  directMembership?: boolean;
+  pushRoute: (route: CommandBarRoute) => void;
+  notify: (body: string, options?: { type?: "info" | "success" | "error"; duration?: number }) => void;
+  closeAll: (options?: { revertThemePreview?: boolean }) => void;
+}): Promise<void> {
+  const stateForCommand = options.getState();
+  const kind = getCollectionCommandKind(options.commandId);
+  const action = getCollectionCommandAction(options.commandId);
+  const deps = options.buildWorkflowDeps();
+  // AW takes a pasted list: every symbol that resolves joins the watchlist, and the others are named.
+  const list = options.commandId === "add-watchlist" && !options.selectedTicker ? pastedSymbolList(options.rawInput) : null;
+  const addList = (found: NonNullable<typeof list>) => addPastedListToWatchlist({
+    commandId: options.commandId,
+    rawInput: options.rawInput ?? "",
+    list: found,
+    explicitTargetId: options.explicitTargetId,
+    activeCollectionId: options.activeCollectionId,
+    getState: options.getState,
+    buildWorkflowDeps: options.buildWorkflowDeps,
+    pushRoute: options.pushRoute,
+    notify: options.notify,
+    closeAll: options.closeAll,
+  });
+  if (list?.separated && await addList(list)) return;
+  // One typed symbol is decided as a symbol of a pasted list is: a match the list would leave for a choice is not added.
+  const typed = action === "add" && !options.selectedTicker && !list && options.rawInput?.trim()
+    ? await refuseTypedChoice(options.rawInput, deps, options.notify)
+    : null;
+  if (typed?.refused) {
+    options.closeAll({ revertThemePreview: false });
+    return;
+  }
+  const resolvedInput = options.selectedTicker
+    ? { symbol: options.selectedTicker.metadata.ticker, ticker: options.selectedTicker }
+    : await resolveTickerInput(
+      options.rawInput,
+      options.activeTickerSymbol,
+      options.activeCollectionId,
+      deps,
+    );
+
+  if (!resolvedInput) {
+    // Spaces alone may be a company's name; addList says when it is not a list.
+    if (list && !list.separated && await addList(list)) return;
+    options.openModeRoute("ticker-search", options.rawInput?.trim() || "", {
+      action: "collection-command",
+      commandId: options.commandId,
+    });
+    return;
+  }
+
+  let resolvedTicker = resolvedInput;
+  const selectSavedOwner = (collectionId?: string | null): boolean => {
+    try {
+      const ticker = resolveCollectionTicker(resolvedTicker.ticker, options.getState().tickers, kind, collectionId);
+      resolvedTicker = { ...resolvedTicker, symbol: ticker.metadata.ticker, ticker };
+      return true;
+    } catch (error) {
+      if (!(error instanceof AmbiguousCollectionTickerError)) throw error;
+      options.notify(error.message, { type: "error" });
+      return false;
+    }
+  };
+  if (!selectSavedOwner(options.explicitTargetId ?? options.activeCollectionId)) return;
+
+  // A venue picked from the add row joins that collection directly. The AP
+  // command still asks for the position.
+  if (kind === "portfolio" && action === "add" && !options.directMembership) {
+    const manualPortfolios = stateForCommand.config.portfolios.filter(isManualPortfolio);
+    if (manualPortfolios.length === 0) {
+      options.notify("Create a manual portfolio first.", { type: "info" });
+      return;
+    }
+
+    const preferredTargetId = options.explicitTargetId
+      ?? (options.activeCollectionId && manualPortfolios.some((portfolio) => portfolio.id === options.activeCollectionId)
+        ? options.activeCollectionId
+        : manualPortfolios.length === 1
+          ? manualPortfolios[0]!.id
+          : null);
+
+    if (!preferredTargetId) {
+      options.pushRoute({
+        kind: "picker",
+        pickerId: "collection-target",
+        title: `Add ${resolvedTicker.symbol} to Portfolio`,
+        query: "",
+        selectedIdx: 0,
+        hoveredIdx: null,
+        options: manualPortfolios.map((portfolio) => {
+          const isMember = resolvedTicker.ticker.metadata.portfolios.includes(portfolio.id);
+          const description = isMember
+            ? `Update position in "${portfolio.name}"`
+            : `Add to "${portfolio.name}"`;
+          return {
+            id: portfolio.id,
+            label: portfolio.name,
+            detail: description,
+            description,
+          };
+        }),
+        payload: {
+          commandId: options.commandId,
+          kind,
+          action,
+          symbol: resolvedTicker.symbol,
+          // The listing itself: its key typed again could read as another (AAA saved for the ASX fund is the US one).
+          ticker: resolvedTicker.ticker,
+        },
+      });
+      return;
+    }
+
+    if (!selectSavedOwner(preferredTargetId)) return;
+    options.openAddToPortfolioWorkflow(resolvedTicker.ticker, preferredTargetId);
+    return;
+  }
+
+  const targetId = options.explicitTargetId
+    ?? (
+      kind === "watchlist" && action === "add"
+        ? resolvePreferredCollectionTarget(
+          stateForCommand,
+          kind,
+          options.activeCollectionId,
+          action,
+          resolvedTicker.ticker,
+        ) ?? resolveSoleCollectionTarget(
+          stateForCommand,
+          kind,
+          action,
+          resolvedTicker.ticker,
+        )
+        : resolvePreferredCollectionTarget(
+          stateForCommand,
+          kind,
+          options.activeCollectionId,
+          action,
+          resolvedTicker.ticker,
+        )
+    );
+
+  if (!targetId) {
+    const targetOptions = getCollectionTargetOptions(stateForCommand, kind, action, resolvedTicker.ticker)
+      .map((option) => ({
+        id: option.id,
+        label: option.label,
+        detail: option.description,
+        description: option.description,
+      }));
+    if (targetOptions.length === 0) {
+      options.notify(
+        action === "add"
+          ? `No ${kind}s are available for ${resolvedTicker.symbol}.`
+          : `${resolvedTicker.symbol} is not in any ${kind}.`,
+        { type: "info" },
+      );
+      return;
+    }
+    options.pushRoute({
+      kind: "picker",
+      pickerId: "collection-target",
+      title: `${getCollectionCommandVerb(action)} ${resolvedTicker.symbol} ${action === "add" ? "to" : "from"} ${kind === "watchlist" ? "Watchlist" : "Portfolio"}`,
+      query: "",
+      selectedIdx: 0,
+      hoveredIdx: null,
+      options: targetOptions,
+      payload: {
+        commandId: options.commandId,
+        kind,
+        action,
+        symbol: resolvedTicker.symbol,
+      },
+    });
+    return;
+  }
+
+  let changed = false;
+  // A listing that joined a portfolio with no shares, from the add row's venue list.
+  let addedToPortfolio: TickerRecord | null = null;
+  if (!selectSavedOwner(targetId)) return;
+  if (kind === "watchlist") {
+    ({ changed } = await applyCollectionMembershipChange(
+      resolvedTicker.ticker,
+      kind,
+      action,
+      targetId,
+      deps,
+    ));
+  } else {
+    const portfolio = stateForCommand.config.portfolios.find((entry) => entry.id === targetId);
+    if (!portfolio || !isManualPortfolio(portfolio)) {
+      options.notify("Choose a manual portfolio.", { type: "error" });
+      return;
+    }
+
+    const result = action === "add"
+      ? addTickerToPortfolio(resolvedTicker.ticker, targetId)
+      : removeTickerFromPortfolio(resolvedTicker.ticker, targetId);
+
+    changed = result.changed;
+    if (result.changed) {
+      await deps.tickerRepository.saveTicker(result.ticker);
+      deps.dispatch({ type: "UPDATE_TICKER", ticker: result.ticker });
+      if (action === "add") addedToPortfolio = result.ticker;
+    }
+  }
+
+  const targetName = (kind === "watchlist"
+    ? stateForCommand.config.watchlists.find((entry) => entry.id === targetId)?.name
+    : stateForCommand.config.portfolios.find((entry) => entry.id === targetId)?.name) || targetId;
+  if (changed) {
+    options.notify(
+      `${action === "add" ? "Added" : "Removed"} ${resolvedTicker.symbol} ${action === "add" ? "to" : "from"} "${targetName}".`,
+      { type: "success" },
+    );
+    if (action === "add") {
+      // Listed only abroad: the venue and currency it went to, as `watchlist add` says it.
+      if (typed?.abroad) options.notify(typed.abroad, { type: "info" });
+      notifyTickerChange(deps.dataProvider, resolvedTicker.ticker, options.notify);
+    }
+  } else {
+    options.notify(
+      action === "add"
+        ? `${resolvedTicker.symbol} is already in "${targetName}".`
+        : `${resolvedTicker.symbol} is not in "${targetName}".`,
+      { type: "info" },
+    );
+  }
+  // Its position form is next, as after the add row's own add; Esc skips it.
+  if (addedToPortfolio) offerPortfolioPosition(options.getState().config, addedToPortfolio, targetId);
+  options.closeAll({ revertThemePreview: false });
+}
+
+/** How long an added symbol's change lookup may take before its toast is dropped. */
+const CHANGE_TOAST_WAIT_MS = 3_000;
+
+/**
+ * The added symbol's change (FB is now META) as its own toast, as `watchlist
+ * add` prints it, once the lookup answers. Nothing waits on it.
+ */
+function notifyTickerChange(
+  dataProvider: WorkflowDeps["dataProvider"],
+  ticker: TickerRecord,
+  notify: (body: string, options?: { type?: "info" }) => void,
+): void {
+  const { ticker: symbol, exchange, name } = ticker.metadata;
+  void startTickerChangeLookup(dataProvider, symbol, exchange).settle(CHANGE_TOAST_WAIT_MS).then((payload) => {
+    // Else the company that merged away from it: GOGL was Golden Ocean, now CMB.Tech's CMBT.
+    const line = tickerChangeLine(describeTickerChange(symbol, payload, { name })) ?? describeFormerIssuer(symbol, payload, { name })?.note;
+    if (line) notify(line, { type: "info" });
+  });
+}

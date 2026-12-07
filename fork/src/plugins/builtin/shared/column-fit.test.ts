@@ -1,0 +1,226 @@
+import { describe, expect, test } from "bun:test";
+import { createDataTableCsv } from "../../../components/data-table/export";
+import { getTableWidth, unfittedTableColumns, type TableWidthColumn } from "../../../components/ui/table-layout";
+import { orderColumns } from "../../../components/ui/data-table/column-order";
+import { CUT_FIGURE, fitColumnCellText } from "../../../components/ui/data-table/opentui/model";
+import type { DataTableColumn } from "../../../components/ui/data-table/types";
+import { QUOTE_EXPORT_IDENTITY_HEADERS, quoteExportIdentityCells } from "../../../market-data/quotes/export-identity";
+import { createTestQuote } from "../../../test-support/data-provider";
+import type { CatalystEvent } from "../../../api-client/catalysts";
+import type { PerpLiquidationPrint } from "../../../api-client/perps";
+import { setReaderClockZone } from "../../../utils/utc-time";
+import { catalystColumns, catalystDateCell } from "../filings/catalysts/model";
+import { letterColumns as secLetterColumns } from "../filings/comment-letters/pane";
+import { companyColumns, fitCompanyColumns } from "../equities/company-kpis/model";
+import { covenantColumns } from "../credit/credit-documents/model";
+import { buildDefiColumns } from "../crypto/crypto-board/defi";
+import { buildCryptoColumns } from "../crypto/crypto-board/model";
+import { calendarColumns } from "../equities/earnings-calls/calendar";
+import { secondHopLayout } from "../equities/earnings-ripple/pane";
+import { DEFAULT_SCREEN } from "../markets/equity-screener/model";
+import { resultColumns } from "../markets/equity-screener/pane";
+import { buildIpoColumns } from "../markets/ipo-calendar/model";
+import { changeColumns, memberColumns, stockFundColumns } from "../markets/members/model";
+import { fitPutColumns } from "../derivatives/options-scenario/csp-screen-pane";
+import { depthColumns, liquidationColumns, printCell, printColumns } from "../crypto/perps/cascade";
+import { boardColumns, compareColumns, rankingColumns } from "../crypto/perps/model";
+import { eligiblePortfolioColumns, fitPortfolioColumns } from "../portfolio/portfolio-list/table";
+import { liveScanColumns } from "../markets/scanner/live-pane";
+import { tableColumns as supplyChainColumns } from "../alt-data/supply-chain/pane";
+import { themeColumns } from "../markets/themes/model";
+import { buildHkColumns } from "../credit/treasury-auctions/hk";
+import { buildAuctionColumns } from "../credit/treasury-auctions/model";
+import { fitBoardColumns as volatilityColumns } from "../macro/volatility/pane";
+import { fitTickerColumn, TICKER_COLUMN_MAX, tickerCells } from "./column-fit";
+
+type Column = TableWidthColumn & { id: string };
+const widths = (columns: readonly Column[]) => Object.fromEntries(columns.map((column) => [column.id, column.width]));
+const table = (name: Partial<Column> = {}): Column[] => [
+  { id: "ticker", label: "Ticker", width: 8, align: "left" },
+  { id: "name", label: "Name", width: 30, align: "left", flexGrow: 1, ...name },
+  { id: "price", label: "Price", width: 10, align: "right" },
+  { id: "return", label: "1D", width: 9, align: "right" },
+];
+
+const portfolioColumns = [
+  { id: "ticker", label: "Ticker", width: 10, align: "left" },
+  { id: "mkt_value", label: "Value", width: 14, align: "right" },
+  { id: "market_cap", label: "Market cap", width: 15, align: "right" },
+  { id: "cost_basis", label: "Cost", width: 14, align: "right" },
+  { id: "pe", label: "P/E", width: 8, align: "right" },
+  { id: "forward_pe", label: "Forward P/E", width: 13, align: "right" },
+] as const;
+const portfolioRows = [{ cell: (column: DataTableColumn) => column.id === "pe" || column.id === "forward_pe" ? "—" : "52", settled: true }];
+
+const fittedTables: [string, (width: number) => readonly DataTableColumn[]][] = [
+  ["Catalysts", (width) => catalystColumns(width, false, false)],
+  ["Company KPIs", (width) => fitCompanyColumns(companyColumns(true, false, true), width, true)],
+  ["Credit documents", covenantColumns],
+  ["Crypto board", buildCryptoColumns],
+  ["DeFi board", (width) => buildDefiColumns(width, "chain")],
+  ["Earnings calls", (width) => calendarColumns(width, { localClock: true })],
+  ["Earnings ripple", (width) => secondHopLayout(width, []).columns],
+  ["Equity screener", (width) => resultColumns(width, DEFAULT_SCREEN, "changePercent", true)],
+  ["Fund members", memberColumns],
+  ["Funds holding a stock", stockFundColumns],
+  ["Fund changes", changeColumns],
+  ["IPO calendar", buildIpoColumns],
+  ["Options screener", fitPutColumns],
+  ["Perps board", boardColumns],
+  ["Perps compare", compareColumns],
+  ["Perps ranking", rankingColumns],
+  ["Perps liquidations", liquidationColumns],
+  ["Perps prints", (width) => printColumns(width, "BTC")],
+  ["Perps depth", depthColumns],
+  ["Portfolio", (width) => fitPortfolioColumns(eligiblePortfolioColumns(portfolioColumns, portfolioRows), width)],
+  ["Scanner", (width) => liveScanColumns(width, [], true)],
+  ["SEC comment letters", (width) => secLetterColumns(width, false)],
+  ["Supply chain", (width) => supplyChainColumns(width, false, false, 10, [[24, 13]])],
+  ["Themes", (width) => themeColumns(width, [])],
+  ["Treasury auctions", (width) => buildAuctionColumns({ width })],
+  ["Hong Kong tenders", (width) => buildHkColumns({ width })],
+  ["Volatility", volatilityColumns],
+];
+
+describe("CSV from pane-fitted tables", () => {
+  test.each(fittedTables)("%s retains the wide table's CSV when columns stop fitting", (_name, fit) => {
+    const narrow = fit(32);
+    const wide = fit(320);
+    expect(narrow.length).toBeLessThan(wide.length);
+    const csv = (columns: readonly DataTableColumn[]) => createDataTableCsv({
+      columns, items: [1], renderCell: (row, column) => ({ text: `${column.id}-${row}` }),
+    });
+    expect(csv(narrow).split(/\r?\n/)[1]).toBe(csv(wide).split(/\r?\n/)[1]);
+  });
+
+  // WEI's session dot column has no label on screen: its CSV heading was blank over "CLOSED". It exports under its title.
+  test("a column drawn without a label exports under its title, else its id", () => {
+    const csv = createDataTableCsv({
+      columns: [{ id: "symbol", label: "Index", width: 8, align: "left" }, { id: "status", label: "", title: "Session", width: 2, align: "left" },
+        { id: "flag", label: " ", width: 2, align: "left" }],
+      items: [1], renderCell: (_row, column) => ({ text: column.id === "status" ? "●" : "x", ...(column.id === "status" ? { value: "CLOSED" } : {}) }),
+    });
+    expect(csv.replace(/^\uFEFF/, "").split(/\r?\n/)).toEqual(["Index,Session,flag", "x,CLOSED,x"]);
+  });
+
+  test("a book writes configured figures in reader order and keeps listing identity while snapshots settle", () => {
+    const configured = portfolioColumns.filter(({ id }) => id !== "forward_pe");
+    const settled = eligiblePortfolioColumns(configured, portfolioRows);
+    const pending = eligiblePortfolioColumns(configured, [...portfolioRows, { cell: () => "—", settled: false }], new Set(["pe"]));
+    const saved = ["ticker", "cost_basis", "market_cap", "mkt_value"];
+    const asOf = "2026-03-16T20:01:00.000Z";
+    const quote = createTestQuote({ lastUpdated: Date.parse(asOf) });
+    const identity = ["Long book", ...quoteExportIdentityCells("AAPL:NASDAQ", quote, Date.parse(asOf), undefined, asOf)];
+    const headers = ["Group", ...QUOTE_EXPORT_IDENTITY_HEADERS];
+    const csv = (columns: DataTableColumn[]) => createDataTableCsv({
+      columns, unfittedColumns: orderColumns(unfittedTableColumns(columns), saved, 1), items: [1],
+      renderCell: (_, column) => ({ text: column.id }),
+      exportIdentity: { headers, cells: () => identity },
+    });
+    const wide = csv(fitPortfolioColumns(settled, 320));
+    expect(wide).toBe(`\uFEFFTicker,Cost,Market cap,Value,${headers.join(",")}\n${[...saved, ...identity].join(",")}`);
+    expect(csv(fitPortfolioColumns(pending, 32))).toBe(wide);
+  });
+
+  test("times drawn on a Singapore reader's clock export as the UTC instants their headers name", () => {
+    setReaderClockZone("Asia/Singapore");
+    const observed = catalystDateCell({ observedAt: "2026-12-04T20:00:00Z" } as CatalystEvent, "observed");
+    const print = { marketId: "binance:BTCUSDT", venue: "binance", symbol: "BTCUSDT", dex: "", side: "long", priceKind: "fill", price: 85_900,
+      quantity: 3, notionalUsd: 257_700, eventAt: "2026-12-04T20:00:00.000Z", receivedAt: "2026-12-04T20:00:01.000Z" } as PerpLiquidationPrint;
+    const received = printCell(print, "receivedAt", { positive: "", negative: "", text: "", textBright: "", textMuted: "", textDim: "" });
+    expect([observed.text, received.text]).toEqual(["05 Dec 2026 04:00", "04:00:01"]);
+    const columns: DataTableColumn[] = [
+      { id: "observed", label: "Observed (UTC)", clockLabel: "Observed", width: 17, align: "left" },
+      { id: "received", label: "Received UTC", clockLabel: "Received", width: 12, align: "left" },
+    ];
+    const csv = createDataTableCsv({ columns, items: [1], renderCell: (_, column) => column.id === "observed" ? observed : received });
+    expect(csv).toBe("\uFEFFObserved (UTC),Received UTC\n2026-12-04T20:00:00Z,2026-12-04T20:00:01.000Z");
+  });
+});
+
+describe("fitTickerColumn", () => {
+  test("a ticker column grows to its longest listing, and never narrows", () => {
+    expect(tickerCells(["SIE:XETRA", null, "MUV2:XETRA", undefined, "ALV"])).toBe(10);
+    expect(tickerCells(["A-VERY-LONG-SYMBOL:VENUE"])).toBe(TICKER_COLUMN_MAX);
+    const columns = table();
+    // Tickers that fit leave the pane's own array as it was.
+    expect(fitTickerColumn(columns, tickerCells(["AAPL", "BRK.B"]), 100)).toBe(columns);
+    expect(fitTickerColumn(columns, 10, 100, "symbol")).toBe(columns);
+  });
+
+  test("the pane's spare cells go first, then the name's, and the figures keep theirs", () => {
+    const columns = table();
+    const set = getTableWidth(columns);
+    // One spare cell past the set widths: the ticker takes it, and the second from the name.
+    expect(widths(fitTickerColumn(columns, 10, set + 1))).toEqual({ ticker: 10, name: 29, price: 10, return: 9 });
+    // No spare cell: both from the name, and the table is as wide as it was.
+    const exact = fitTickerColumn(columns, 10, set);
+    expect(widths(exact)).toEqual({ ticker: 10, name: 28, price: 10, return: 9 });
+    expect(getTableWidth(exact)).toBe(set);
+    // The name stops at the floor a fit narrows it to (half its width, never under 12): the ticker gets what is above it.
+    expect(widths(fitTickerColumn(table({ width: 14 }), 14, getTableWidth(table({ width: 14 }))))).toEqual({ ticker: 10, name: 12, price: 10, return: 9 });
+  });
+
+  test("a pane too narrow for the table leaves every column to the existing drop order", () => {
+    const columns = table();
+    // The name's 15 cells above its floor are what an overflow of 15 already costs it.
+    expect(fitTickerColumn(columns, 10, getTableWidth(columns) - 15)).toBe(columns);
+    expect(widths(fitTickerColumn(columns, 10, getTableWidth(columns) - 14))).toEqual({ ticker: 9, name: 29, price: 10, return: 9 });
+  });
+
+  test("only text gives way: a growing figure column does not, a named column does", () => {
+    const figures = table({ flexGrow: 0 }).map((column) => column.id === "price" ? { ...column, flexGrow: 1 } : column);
+    expect(fitTickerColumn(figures, 10, getTableWidth(figures))).toBe(figures);
+    expect(widths(fitTickerColumn(figures, 10, getTableWidth(figures), "ticker", "name"))).toEqual({ ticker: 10, name: 28, price: 10, return: 9 });
+  });
+});
+
+describe("MEMB columns", () => {
+  test("a venue-qualified ticker shows whole at every width, and no other column moves or leaves", () => {
+    for (let width = 30; width <= 240; width += 1) {
+      for (const movers of [false, true]) {
+        const before = memberColumns(width, movers);
+        const after = memberColumns(width, movers, tickerCells(["SIE:XETRA", "MUV2:XETRA"]));
+        const others = (columns: typeof before) => columns.filter((column) => column.id !== "symbol" && column.id !== "name").map((column) => [column.id, column.width]);
+        expect(others(after)).toEqual(others(before));
+        expect(getTableWidth(after)).toBe(getTableWidth(before));
+        const name = after.find((column) => column.id === "name");
+        // While the pane keeps a name column, the ticker has its ten cells and the name still grows.
+        if (name) {
+          expect(after.find((column) => column.id === "symbol")!.width).toBe(10);
+          expect(name.flexGrow).toBe(1);
+          expect(name.width).toBeGreaterThanOrEqual(12);
+        }
+      }
+      const funds = stockFundColumns(width, tickerCells(["XDAX:XETRA"]));
+      expect(funds.filter((column) => column.id !== "ticker" && column.id !== "name")).toEqual(stockFundColumns(width).filter((column) => column.id !== "ticker" && column.id !== "name"));
+    }
+    // US tickers: the table is what it always was.
+    expect(memberColumns(187, false, tickerCells(["AAPL", "BRK.B"]))).toEqual(memberColumns(187));
+  });
+});
+
+describe("columns the viewport cuts", () => {
+  // Eight-cell columns scrolled part out of view: `inset` cells hidden on the left, `width` showing.
+  const cut = (text: string, align: string, inset: number, width: number) => fitColumnCellText(text, 8, align, { inset, width }).text;
+
+  test("a right-aligned figure the edge cuts shows the cut mark, never its last digits or a blank", () => {
+    // Cut on the right: the mark sits against the edge.
+    expect(cut("+11.3%", "right", 0, 5)).toBe(`    ${CUT_FIGURE}`);
+    // Cut on the left: the mark sits where the figure ends, not `1.3%`.
+    expect(cut("+11.3%", "right", 4, 4)).toBe(`   ${CUT_FIGURE}`);
+    // Not cut, though the column is: the figure shows whole.
+    expect(cut("+11.3%", "right", 1, 7)).toBe(" +11.3%");
+    // A dash for no value is cut like a figure; only an empty cell stays blank.
+    expect(cut("\u2014", "right", 0, 5)).toBe(`    ${CUT_FIGURE}`);
+    expect(cut("\u2014", "right", 1, 7)).toBe("      \u2014");
+    expect(cut("", "right", 0, 5)).toBe("     ");
+    expect(cut("+11.3%", "right", 0, 0)).toBe("");
+  });
+
+  test("left-aligned text the edge cuts ends in the cut mark", () => {
+    expect(cut("Hang Seng", "left", 0, 6)).toBe(`Hang${CUT_FIGURE} `);
+    expect(cut("Hang Seng", "left", 2, 6)).toBe(`Hang${CUT_FIGURE} `);
+    expect(cut("HSTECH", "left", 0, 6)).toBe("HSTECH");
+  });
+});

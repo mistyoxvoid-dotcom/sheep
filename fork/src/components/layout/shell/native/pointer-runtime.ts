@@ -1,0 +1,199 @@
+import { useCallback, type Dispatch, type SetStateAction } from "react";
+import type { DockDividerLayout, FloatingRect, LayoutBounds } from "../../../../layout/pane-manager";
+import type { ActionMenuState } from "../action-menu-overlay";
+import type { ShellDragRuntimeState, ShellMouseEvent } from "../drag/runtime";
+import type { ResizeEdges } from "../drag";
+import type { WindowEditState } from "../../window-edit/mode";
+
+interface UseShellNativePointerRuntimeOptions {
+  appHeaderHeight: number;
+  dragRuntime: ShellDragRuntimeState;
+  focusPane: (paneId: string) => void;
+  handleActiveDrag: (event: ShellMouseEvent) => void;
+  handleFloatingClose: (paneId: string) => void;
+  menuState: ActionMenuState | null;
+  nativePaneChrome: boolean;
+  openPaneMenu: (
+    paneId: string,
+    rect: LayoutBounds,
+    event?: { preventDefault?: () => void; stopPropagation?: () => void },
+  ) => void;
+  selectWindowModePane: (paneId: string) => void;
+  setHoveredMenuItemId: Dispatch<SetStateAction<string | null>>;
+  setMenuState: Dispatch<SetStateAction<ActionMenuState | null>>;
+  transientFocusActive: boolean;
+  windowMode: WindowEditState | null;
+  commandBarOpen?: boolean;
+}
+
+export function useShellNativePointerRuntime({
+  appHeaderHeight,
+  dragRuntime,
+  focusPane,
+  handleActiveDrag,
+  handleFloatingClose,
+  menuState,
+  nativePaneChrome,
+  openPaneMenu,
+  selectWindowModePane,
+  setHoveredMenuItemId,
+  setMenuState,
+  transientFocusActive,
+  windowMode,
+  commandBarOpen = false,
+}: UseShellNativePointerRuntimeOptions) {
+  const {
+    startDrag,
+    updateDividerPreview,
+    updateDragFloatingRect,
+  } = dragRuntime;
+
+  const getShellPointer = useCallback((event: ShellMouseEvent) => ({
+    x: event.preciseX ?? event.x,
+    y: (event.preciseY ?? event.y) - appHeaderHeight,
+  }), [appHeaderHeight]);
+
+  const focusNativePane = useCallback((paneId: string) => {
+    if (menuState) {
+      setMenuState(null);
+      setHoveredMenuItemId(null);
+    }
+    focusPane(paneId);
+  }, [focusPane, menuState, setHoveredMenuItemId, setMenuState]);
+
+  const handleNativePaneMouseDown = useCallback((paneId: string, event: ShellMouseEvent) => {
+    if (commandBarOpen) {
+      event.stopPropagation();
+      event.preventDefault();
+      return;
+    }
+    if (windowMode) {
+      selectWindowModePane(paneId);
+      event.stopPropagation();
+      event.preventDefault();
+      return;
+    }
+    queueMicrotask(() => {
+      if (event.isDefaultPrevented?.()) return;
+      focusNativePane(paneId);
+    });
+  }, [commandBarOpen, focusNativePane, selectWindowModePane, windowMode]);
+
+  const startNativePaneDrag = useCallback((
+    mode: "floating" | "docked" | "tab",
+    paneId: string,
+    rect: LayoutBounds,
+    event: ShellMouseEvent,
+    options?: { focus?: boolean },
+  ) => {
+    if (!nativePaneChrome || commandBarOpen || windowMode || transientFocusActive || event.button === 2) return;
+    const pointer = getShellPointer(event);
+    if (options?.focus) focusNativePane(paneId);
+    const origRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    startDrag({ type: "pane-drag", paneId, mode, startX: pointer.x, startY: pointer.y, origRect });
+    if (mode === "floating") updateDragFloatingRect({ paneId, rect: origRect });
+    event.preventDefault();
+  }, [commandBarOpen, focusNativePane, getShellPointer, nativePaneChrome, startDrag, transientFocusActive, updateDragFloatingRect, windowMode]);
+
+  const startNativeFloatingDrag = useCallback((paneId: string, rect: FloatingRect, event: ShellMouseEvent) => {
+    startNativePaneDrag("floating", paneId, rect, event, { focus: true });
+  }, [startNativePaneDrag]);
+
+  /** A press that may become a move of a docked pane. */
+  const startNativeDockedDrag = useCallback((paneId: string, rect: LayoutBounds, event: ShellMouseEvent, options?: { focus?: boolean }) => {
+    startNativePaneDrag("docked", paneId, rect, event, { focus: options?.focus !== false });
+  }, [startNativePaneDrag]);
+
+  /** A press on a tab of a floating stack: a move pulls that tab out as an outline, the stack staying where it is. */
+  const startNativeTabDrag = useCallback((paneId: string, rect: FloatingRect, event: ShellMouseEvent) => {
+    startNativePaneDrag("tab", paneId, rect, event);
+  }, [startNativePaneDrag]);
+
+  const startNativeFloatResize = useCallback((paneId: string, rect: FloatingRect, event: ShellMouseEvent, edges?: ResizeEdges) => {
+    if (!nativePaneChrome) return;
+    if (commandBarOpen) return;
+    if (transientFocusActive) return;
+
+    const pointer = getShellPointer(event);
+    if (windowMode) {
+      selectWindowModePane(paneId);
+    } else {
+      focusNativePane(paneId);
+    }
+    startDrag({
+      type: "float-resize",
+      paneId,
+      startX: pointer.x,
+      startY: pointer.y,
+      origRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      edges,
+    });
+    updateDragFloatingRect({ paneId, rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+    event.stopPropagation();
+    event.preventDefault();
+  }, [commandBarOpen, focusNativePane, getShellPointer, nativePaneChrome, selectWindowModePane, startDrag, transientFocusActive, updateDragFloatingRect, windowMode]);
+
+  const startNativeDividerDrag = useCallback((divider: DockDividerLayout, event: ShellMouseEvent) => {
+    if (!nativePaneChrome) return;
+    if (commandBarOpen) return;
+    if (transientFocusActive) return;
+
+    const pointer = getShellPointer(event);
+    if (menuState) {
+      setMenuState(null);
+      setHoveredMenuItemId(null);
+    }
+    startDrag({
+      type: "divider",
+      path: divider.path,
+      axis: divider.axis,
+      startX: pointer.x,
+      startY: pointer.y,
+      startRatio: divider.ratio,
+      bounds: divider.bounds,
+    });
+    updateDividerPreview({
+      pathKey: divider.path.join("."),
+      rect: divider.rect,
+      ratio: divider.ratio,
+    });
+    event.stopPropagation();
+    event.preventDefault();
+  }, [commandBarOpen, getShellPointer, menuState, nativePaneChrome, setHoveredMenuItemId, setMenuState, startDrag, transientFocusActive, updateDividerPreview]);
+
+  const handlePaneAction = useCallback((paneId: string, rect: LayoutBounds, event: ShellMouseEvent) => {
+    if (commandBarOpen) return;
+    if (windowMode) return;
+    if (event.button === 2) return;
+    event.stopPropagation();
+    event.preventDefault();
+    openPaneMenu(paneId, rect, event);
+  }, [commandBarOpen, openPaneMenu, windowMode]);
+
+  const handleNativePaneContextMenu = useCallback((paneId: string, rect: LayoutBounds, event: ShellMouseEvent) => {
+    if (commandBarOpen) return;
+    if (windowMode) return;
+    openPaneMenu(paneId, rect, event);
+  }, [commandBarOpen, openPaneMenu, windowMode]);
+
+  const handleFloatingCloseMouseDown = useCallback((paneId: string, event: ShellMouseEvent) => {
+    if (commandBarOpen) return;
+    if (windowMode) return;
+    event.stopPropagation();
+    event.preventDefault();
+    handleFloatingClose(paneId);
+  }, [commandBarOpen, handleFloatingClose, windowMode]);
+
+  return {
+    handleFloatingCloseMouseDown,
+    handleNativeDrag: handleActiveDrag,
+    handleNativePaneContextMenu,
+    handleNativePaneMouseDown,
+    handlePaneAction,
+    startNativeDividerDrag,
+    startNativeDockedDrag,
+    startNativeFloatingDrag,
+    startNativeFloatResize,
+    startNativeTabDrag,
+  };
+}

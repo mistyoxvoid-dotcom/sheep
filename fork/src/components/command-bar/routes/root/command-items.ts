@@ -1,0 +1,277 @@
+import type { AppState } from "../../../../state/app/context";
+import type { TickerRecord } from "../../../../types/ticker";
+import { isManualPortfolio } from "../../../../portfolio/mutations";
+import type { Command } from "../../commands/registry";
+import type { ResultItem } from "../../list/model";
+import { canRestartToApply, type UpdateProgress } from "../../../../updater";
+import { NIGHTLY_CHANNEL_SUMMARY, resolveUpdateChannel } from "../../../../updater/channel";
+import { updateFailureReason } from "../../../../updater/failure";
+import { t, tf } from "../../../../i18n";
+import { isPrereleaseVersion } from "../../../../utils/semver";
+import { VERSION } from "../../../../version";
+import { resolveHeaderMarket, systemTimeZone } from "../../../../market-data/market/header-market";
+import { desktopHandoff, type DesktopHandoff } from "../../../../app/desktop-handoff";
+
+/** "Update failed: download interrupted", as the header says it. */
+function failedUpdateLabel(progress: UpdateProgress): string {
+  const reason = progress.failure ? t(updateFailureReason(progress.failure)) : (progress.error ?? "").replace(/\s+/g, " ").trim();
+  return tf("Update failed: {error}", { error: reason });
+}
+
+/** The whole error under the failed update's row, unless the label already says all of it. */
+function failedUpdateLines(progress: UpdateProgress): ResultItem["lines"] {
+  const error = (progress.error ?? "").replace(/\s+/g, " ").trim();
+  if (!progress.failure || !error) return undefined;
+  return [{ segments: [{ text: error, emphasis: "muted" }] }];
+}
+
+interface RootCommandItemBuilderOptions {
+  activeCollectionId: string | null;
+  activeTickerData: TickerRecord | null | undefined;
+  activeTickerSymbol: string | null;
+  hasPaneSettings: (paneId: string) => boolean;
+  runDirectCommand: (command: Command, arg: string) => void;
+  state: AppState;
+}
+
+export function createRootCommandItemBuilder({
+  activeCollectionId,
+  activeTickerData,
+  activeTickerSymbol,
+  hasPaneSettings,
+  runDirectCommand,
+  state,
+}: RootCommandItemBuilderOptions): (command: Command, arg?: string) => ResultItem | null {
+  const isWatchlistTab = state.config.watchlists.some(
+    (entry) => entry.id === activeCollectionId,
+  );
+  const isPortfolioTab = state.config.portfolios.some(
+    (entry) => entry.id === activeCollectionId,
+  );
+  const manualPortfolios = state.config.portfolios.filter(isManualPortfolio);
+  const tickerData = activeTickerData;
+  const focusedPaneHasSettings =
+    !!state.focusedPaneId && hasPaneSettings(state.focusedPaneId);
+
+  const targetWatchlistId = isWatchlistTab
+    ? activeCollectionId
+    : state.config.watchlists[0]?.id ?? null;
+  const targetPortfolioId = isPortfolioTab
+    ? manualPortfolios.find((entry) => entry.id === activeCollectionId)?.id ?? null
+    : manualPortfolios[0]?.id ?? null;
+
+  // Read only where the command is offered (the web app, signed in: surface/index.tsx), once for its row.
+  let handoffRead: DesktopHandoff | null | undefined;
+  const handoff = () => (handoffRead === undefined ? (handoffRead = desktopHandoff(state)) : handoffRead);
+
+  function shouldShow(command: Command): boolean {
+    switch (command.id) {
+      case "add-watchlist":
+        return (
+          !!tickerData &&
+          !!targetWatchlistId &&
+          !tickerData.metadata.watchlists.includes(targetWatchlistId)
+        );
+      case "remove-watchlist":
+        return !!tickerData && tickerData.metadata.watchlists.length > 0;
+      case "add-portfolio":
+        return !!tickerData && manualPortfolios.length > 0;
+      case "remove-portfolio":
+        return !!tickerData && tickerData.metadata.portfolios.some((id) =>
+          state.config.portfolios.some(
+            (entry) => entry.id === id && isManualPortfolio(entry),
+          ),
+        );
+      case "set-portfolio-position":
+        return manualPortfolios.length > 0;
+      case "disconnect-broker-account":
+        return state.config.brokerInstances.length > 0;
+      case "delete-watchlist":
+        return state.config.watchlists.length > 0;
+      case "delete-portfolio":
+        return manualPortfolios.length > 0;
+      case "pane-settings":
+        return focusedPaneHasSettings;
+      case "open-in-desktop-app":
+        return handoff() !== null;
+      default:
+        return true;
+    }
+  }
+
+  function smartLabel(command: Command): string {
+    switch (command.id) {
+      case "add-watchlist":
+        return activeTickerSymbol ? `Add ${activeTickerSymbol} to Watchlist` : command.label;
+      case "remove-watchlist":
+        return activeTickerSymbol ? `Remove ${activeTickerSymbol} from Watchlist` : command.label;
+      case "add-portfolio":
+        return activeTickerSymbol ? `Add ${activeTickerSymbol} to Portfolio` : command.label;
+      case "remove-portfolio":
+        return activeTickerSymbol ? `Remove ${activeTickerSymbol} from Portfolio` : command.label;
+      case "set-portfolio-position":
+        return activeTickerSymbol ? `Set Position for ${activeTickerSymbol}` : command.label;
+      case "open-in-desktop-app":
+        return tf("Open {symbol} in Desktop App", { symbol: handoff()?.ticker ?? "" });
+      // The row only shows its label, so a downloaded update is announced there,
+      // and a failed one with its reason; Enter restarts into the one and retries the other.
+      case "check-for-updates":
+        if (state.updateProgress?.phase === "ready") return "Update ready, restart to apply";
+        if (state.updateProgress?.phase === "error") return failedUpdateLabel(state.updateProgress);
+        return command.label;
+      default:
+        return command.label;
+    }
+  }
+
+  function smartDetail(command: Command): string {
+    switch (command.id) {
+      case "add-watchlist": {
+        const name = state.config.watchlists.find(
+          (entry) => entry.id === targetWatchlistId,
+        )?.name;
+        return name ? `in "${name}"` : command.description;
+      }
+      case "remove-watchlist": {
+        const names = tickerData?.metadata.watchlists
+          .map((id) => state.config.watchlists.find((entry) => entry.id === id)?.name)
+          .filter(Boolean);
+        return names?.length ? `from "${names.join(", ")}"` : command.description;
+      }
+      case "add-portfolio": {
+        const name = state.config.portfolios.find(
+          (entry) => entry.id === targetPortfolioId,
+        )?.name;
+        return name ? `in "${name}"` : command.description;
+      }
+      case "remove-portfolio": {
+        const names = tickerData?.metadata.portfolios
+          .map((id) => state.config.portfolios.find(
+            (entry) => entry.id === id && isManualPortfolio(entry),
+          )?.name)
+          .filter(Boolean);
+        return names?.length ? `from "${names.join(", ")}"` : command.description;
+      }
+      case "set-portfolio-position": {
+        const name = state.config.portfolios.find(
+          (entry) => entry.id === targetPortfolioId,
+        )?.name;
+        return name ? `in "${name}"` : command.description;
+      }
+      case "check-for-updates":
+        if (state.updateProgress?.phase === "downloading") {
+          return `Downloading v${state.updateAvailable?.version}: ${state.updateProgress.percent ?? 0}%`;
+        }
+        if (state.updateProgress?.phase === "replacing") return "Installing update";
+        if (state.updateProgress?.phase === "ready") return "Update ready, restart to apply";
+        if (state.updateProgress?.phase === "done") {
+          return state.updateProgress.message ?? "Update ready, restart to apply";
+        }
+        if (state.updateProgress?.phase === "error") {
+          return `${failedUpdateLabel(state.updateProgress)}. ${state.updateProgress.error ?? ""}`.trim();
+        }
+        if (state.updateCheckInProgress) return "Checking releases now";
+        if (state.updateAvailable) {
+          return `Latest available: v${state.updateAvailable.version}`;
+        }
+        if (state.updateNotice) return state.updateNotice;
+        return command.description;
+      case "header-market":
+        return `Currently ${resolveHeaderMarket(state.config.headerMarket, systemTimeZone()).label}`;
+      case "toggle-value-flashing":
+        return state.config.valueFlashingEnabled ? "Currently on" : "Currently off";
+      case "toggle-presentation-mode":
+        return state.config.presentationMode ? "Currently on" : "Currently off";
+      case "toggle-since-last-visit":
+        return state.config.sinceLastVisit === false
+          ? "Currently off"
+          : "Currently on: alerts, earnings and moves in your tickers show above the layout when you come back";
+      case "toggle-crash-reports":
+        return state.config.telemetry?.crashReports === false ? "Currently off" : "Currently on";
+      case "toggle-usage-counts":
+        return state.config.telemetry?.usage === false ? "Currently off" : "Currently on";
+      case "release-channel":
+        if (resolveUpdateChannel(state.config) === "nightly") return `Currently nightly: ${NIGHTLY_CHANNEL_SUMMARY}`;
+        return isPrereleaseVersion(VERSION)
+          ? "Currently stable: this nightly build stays until a newer stable release"
+          : "Currently stable";
+      case "font-size-increase":
+      case "font-size-decrease":
+        return `Currently ${state.config.fontSize ?? 12}px`;
+      default:
+        return command.description;
+    }
+  }
+
+  /** The shortcut on the right; the telemetry switches show their state there instead. */
+  function smartRight(command: Command, arg: string): string | undefined {
+    switch (command.id) {
+      case "language":
+        return arg || command.prefix;
+      case "toggle-crash-reports":
+        return state.config.telemetry?.crashReports === false ? "off" : "on";
+      case "toggle-usage-counts":
+        return state.config.telemetry?.usage === false ? "off" : "on";
+      case "toggle-since-last-visit":
+        return state.config.sinceLastVisit === false ? "off" : "on";
+      // Its code stays beside its state: the detail saying it is cut first on a narrow bar.
+      case "toggle-value-flashing":
+        return `${command.prefix} ${state.config.valueFlashingEnabled ? "on" : "off"}`;
+      case "release-channel":
+        return resolveUpdateChannel(state.config);
+      default:
+        return command.prefix || undefined;
+    }
+  }
+
+  function smartSearchText(command: Command): string {
+    switch (command.id) {
+      case "set-portfolio-position":
+        return "edit position update position modify position manual position portfolio position";
+      // "update" is a whole word here so it lands on this command before Set
+      // Portfolio Position (whose keywords say "update position") and Release
+      // Channel, which keeps the word further back.
+      // Ready and failed rename the row; its own name still finds it.
+      case "check-for-updates":
+        if (state.updateProgress?.phase === "ready") return "update check for updates restart relaunch";
+        if (state.updateProgress?.phase === "error") return "update check for updates retry";
+        return "update";
+      case "release-channel":
+        return "nightly stable beta prerelease update updates channel";
+      case "run-setup-again":
+        return "settings onboarding wizard guide first run start over desks holdings";
+      case "toggle-since-last-visit":
+        return "settings return strip what changed moves alerts earnings reported since away recap welcome back";
+      case "open-in-desktop-app":
+        return "desktop app continue hand off handoff native installed mac macos";
+      case "quit":
+        return "quit exit";
+      default:
+        return "";
+    }
+  }
+
+  return (command, arg = "") => {
+    if (!shouldShow(command)) return null;
+    return {
+      id: command.id,
+      label: smartLabel(command),
+      detail: smartDetail(command),
+      category: command.category,
+      kind: "command",
+      right: smartRight(command, arg),
+      shortcutQuery: command.prefix || undefined,
+      searchText: smartSearchText(command),
+      commandWords: ["new-portfolio", "new-watchlist", "new-window"].includes(command.id) ? ["new"] : undefined,
+      ...(command.id === "check-for-updates" && state.updateProgress?.phase === "error"
+        ? { lines: failedUpdateLines(state.updateProgress) }
+        : {}),
+      // Busy while it checks, downloads or installs; a failed update is retried from here.
+      disabled:
+        command.id === "check-for-updates" &&
+        (state.updateCheckInProgress
+          || (!!state.updateProgress && !canRestartToApply(state.updateProgress) && state.updateProgress.phase !== "error")),
+      action: () => runDirectCommand(command, arg),
+    };
+  };
+}

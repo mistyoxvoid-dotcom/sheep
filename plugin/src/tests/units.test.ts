@@ -1,0 +1,214 @@
+import { describe, expect, test } from "bun:test";
+import { brailleChart, brailleSparkline, formatSigned } from "../braille.ts";
+import { buildBasis, contractFor } from "../basis.ts";
+import { annualizedPercent, dailyPercent } from "../funding.ts";
+import { parseFeed } from "../news.ts";
+import { daysForRange } from "../provider.ts";
+import { targetOf, VENUE_NAMES } from "../symbols.ts";
+
+describe("braille chart", () => {
+  test("draws one line per requested row", () => {
+    const chart = brailleChart([1, 2, 3, 2, 1], 10, 3);
+    expect(chart).toHaveLength(3);
+  });
+
+  test("plots braille cells, not block characters", () => {
+    const chart = brailleChart([1, 5, 2, 8, 3], 8, 2).join("");
+    expect(/[\u2801-\u28ff]/.test(chart)).toBe(true);
+  });
+
+  test("an empty series still fills the box with spaces", () => {
+    const chart = brailleChart([], 4, 2);
+    expect(chart).toHaveLength(2);
+    expect(chart.every((line) => line.trim() === "")).toBe(true);
+  });
+
+  test("a flat series does not divide by zero", () => {
+    const chart = brailleChart([2, 2, 2], 4, 1);
+    expect(chart).toHaveLength(1);
+    expect(chart[0]).toBeDefined();
+  });
+
+  test("sparkline is one row", () => {
+    expect(brailleSparkline([1, 4, 2], 6)).toHaveLength(6);
+  });
+
+  test("signed formatting keeps the sign", () => {
+    expect(formatSigned(1.25, 2, "%")).toBe("+1.25%");
+    expect(formatSigned(-1.25, 2, "%")).toBe("-1.25%");
+  });
+});
+
+describe("funding normalization", () => {
+  test("an 8-hour Binance rate annualizes at 3 settlements a day", () => {
+    // The figure the old build verified: 0.00001513 x 3 x 365 = 1.6567%.
+    expect(annualizedPercent(0.00001513, 3)).toBeCloseTo(1.656735, 5);
+  });
+
+  test("the same rate on an hourly venue is eight times the annual figure", () => {
+    const binance = annualizedPercent(0.00001513, 3);
+    const hyperliquid = annualizedPercent(0.00001513, 24);
+    expect(hyperliquid / binance).toBeCloseTo(8, 6);
+  });
+
+  test("daily is the annual figure over a year", () => {
+    expect(dailyPercent(0.0001, 3)).toBeCloseTo(0.03, 6);
+  });
+});
+
+describe("basis arithmetic", () => {
+  const base = {
+    listing: "PERP:ETH",
+    coin: "ETH",
+    spot: 1500,
+    spotVenue: "Binance Spot",
+    perp: 1503,
+    perpVenue: "Binance USD-M",
+    changePercent: 4.65,
+    fundingRate: 0.00001513,
+    intervalHours: 8,
+    settlementsPerDay: 3,
+    nextFundingTime: null,
+    at: 1_700_000_000_000,
+  };
+
+  test("basis is perp minus spot, in bps", () => {
+    const reading = buildBasis(base);
+    expect(reading.basis).toBeCloseTo(3, 6);
+    expect(reading.basisBps).toBeCloseTo(20, 6);
+    expect(reading.basisPercent).toBeCloseTo(0.2, 6);
+  });
+
+  test("funding keeps the venue interval and the annualized figure", () => {
+    const reading = buildBasis(base);
+    expect(reading.intervalHours).toBe(8);
+    expect(reading.fundingApr).toBeCloseTo(1.656735, 5);
+    expect(reading.fundingDailyPercent).toBeCloseTo(0.004539, 6);
+  });
+
+  test("a negative basis reads negative", () => {
+    const reading = buildBasis({ ...base, spot: 1500, perp: 1497 });
+    expect(reading.basisBps).toBeCloseTo(-20, 6);
+  });
+
+  test("a contract symbol is not double-suffixed", () => {
+    expect(contractFor("ETH", "binance")).toBe("ETHUSDT");
+    expect(contractFor("ETHUSDT", "binance")).toBe("ETHUSDT");
+    expect(contractFor("ETH", "hyperliquid")).toBe("ETH");
+  });
+});
+
+describe("range to bars", () => {
+  test("one day asks for two bars so a previous close exists", () => {
+    expect(daysForRange("1D" as never)).toBe(2);
+  });
+
+  test("common ranges map to their day counts", () => {
+    expect(daysForRange("1M" as never)).toBe(31);
+    expect(daysForRange("3M" as never)).toBe(92);
+    expect(daysForRange("1Y" as never)).toBe(365);
+  });
+
+  test("max asks for a thousand bars", () => {
+    expect(daysForRange("MAX" as never)).toBe(1000);
+  });
+
+  test("an unknown range falls back to a month", () => {
+    expect(daysForRange("nonsense" as never)).toBe(31);
+  });
+});
+
+describe("ticker to venue", () => {
+  test("a Binance contract is futures, never spot", () => {
+    const target = targetOf("ETHUSDT", "BINANCE");
+    expect(target?.venue).toBe("binance-futures");
+    expect(target?.symbol).toBe("ETHUSDT");
+  });
+
+  test("a bare coin on the Binance venue becomes its contract", () => {
+    expect(targetOf("SOL", "BINANCE")?.symbol).toBe("SOLUSDT");
+  });
+
+  test("a dash pair on Binance is the spot market", () => {
+    const target = targetOf("BTC-USD", "BINANCE");
+    expect(target?.venue).toBe("binance-spot");
+    expect(target?.symbol).toBe("BTCUSD");
+  });
+
+  test("Hyperliquid keeps its own coin names and builder dexs", () => {
+    expect(targetOf("ETH", "HYPERLIQUID")?.venue).toBe("hyperliquid");
+    expect(targetOf("ETH", "HYPERLIQUID")?.symbol).toBe("ETH");
+    expect(targetOf("XYZ-BRENTOIL", "HYPERLIQUID")?.symbol).toBe("xyz:BRENTOIL");
+    expect(targetOf("KPEPE", "HYPERLIQUID")?.symbol).toBe("kPEPE");
+  });
+
+  test("a US listing goes to Yahoo", () => {
+    expect(targetOf("AAPL", "NASDAQ")?.venue).toBe("yahoo");
+    expect(targetOf("SPY", "")?.venue).toBe("yahoo");
+  });
+
+  test("a share class is spelled Yahoo's way", () => {
+    expect(targetOf("BRK.B", "NYSE")?.symbol).toBe("BRK-B");
+    expect(targetOf("BRK-B", "")?.symbol).toBe("BRK-B");
+  });
+
+  test("an index and a currency pair keep their symbols", () => {
+    expect(targetOf("^TNX", "")?.symbol).toBe("^TNX");
+    expect(targetOf("EURUSD=X", "")?.symbol).toBe("EURUSD=X");
+  });
+
+  test("a bare coin with no exchange is Binance spot", () => {
+    const target = targetOf("ETH", "");
+    expect(target?.venue).toBe("binance-spot");
+    expect(target?.symbol).toBe("ETHUSDT");
+  });
+
+  test("a contract symbol with no exchange is spot", () => {
+    expect(targetOf("DOGEUSDT", "")?.venue).toBe("binance-spot");
+  });
+
+  test("the listing keeps its own exchange beside the venue", () => {
+    const target = targetOf("ETH", "HYPERLIQUID");
+    expect(target?.exchange).toBe("HYPERLIQUID");
+    expect(target?.requested).toBe("ETH");
+  });
+
+  test("a venue this plugin does not price is refused, not guessed", () => {
+    expect(targetOf("BTC", "BYBIT")).toBeNull();
+  });
+
+  test("an empty ticker is refused", () => {
+    expect(targetOf("", "")).toBeNull();
+  });
+
+  test("venue display names are the quote's priceVenue", () => {
+    expect(VENUE_NAMES["binance-futures"]).toBe("Binance USD-M");
+    expect(VENUE_NAMES.hyperliquid).toBe("Hyperliquid");
+    expect(VENUE_NAMES.yahoo).toBe("Yahoo Finance");
+  });
+});
+
+describe("news feed parsing", () => {
+  const rss = `<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
+    <item><title>Nvidia beats estimates</title><link>https://example.com/a</link>
+      <pubDate>Mon, 07 Dec 2026 04:30:00 GMT</pubDate>
+      <description><![CDATA[<p>Shares rose &amp; kept going</p>]]></description></item>
+    <item><title>Second story</title><link>https://example.com/b</link>
+      <pubDate>Mon, 07 Dec 2026 03:00:00 GMT</pubDate></item>
+    </channel></rss>`;
+
+  test("reads every item", () => {
+    expect(parseFeed(rss, "Test Wire")).toHaveLength(2);
+  });
+
+  test("keeps the publication time", () => {
+    const first = parseFeed(rss, "Test Wire")[0]!;
+    expect(first.publishedAt.getUTCHours()).toBe(4);
+    expect(first.publishedAt.getUTCMinutes()).toBe(30);
+  });
+
+  test("strips markup and decodes entities from the description", () => {
+    const first = parseFeed(rss, "Test Wire")[0]!;
+    expect(first.summary).toBe("Shares rose & kept going");
+  });
+});

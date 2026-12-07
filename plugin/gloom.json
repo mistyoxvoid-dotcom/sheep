@@ -1,0 +1,31 @@
+{
+  "id": "gloom-independent",
+  "name": "Gloom Independent",
+  "tagline": "Every price and headline straight from the venue — no Gloom Cloud",
+  "description": "Sheep's market data. Spot crypto from Binance Spot, perpetuals from Binance USD-M futures and Hyperliquid, equities, ETFs, indices and FX from Yahoo Finance including pre- and post-market, and per-ticker plus general news from Yahoo and the wires. Ships the BASIS pane: live spot-versus-perp basis, funding normalized to a daily rate, annualized APR and a braille spread chart.",
+  "categories": ["data", "crypto", "news", "research"],
+  "targets": ["cli", "tui", "desktop", "web"],
+  "hosts": [
+    "api.binance.com",
+    "fapi.binance.com",
+    "api.hyperliquid.xyz",
+    "query1.finance.yahoo.com",
+    "feeds.finance.yahoo.com",
+    "feeds.content.dowjones.io",
+    "www.coindesk.com",
+    "cointelegraph.com"
+  ],
+  "linkHosts": ["www.coindesk.com", "www.marketwatch.com", "cointelegraph.com"],
+  "contributes": {
+    "panes": ["basis"],
+    "capabilities": ["asset-data.gloom-independent", "news.gloom-independent"],
+    "shortcuts": [
+      {
+        "code": "BASIS",
+        "name": "Perp Basis",
+        "description": "Spot versus perpetual basis, funding as a daily rate and annualized APR, next funding countdown and a live braille spread chart."
+      }
+    ]
+  },
+  "minGloom": "0.20.28"
+}

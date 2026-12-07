@@ -1,0 +1,180 @@
+import { expect, setSystemTime, test } from "bun:test";
+import type { CorporateActionsData, TickerFinancials } from "../../types/financials";
+import { fundamentalsReportTables, renderFundamentalsReport, selectRecentTickerNews } from "./ticker";
+import { marketDataCliCommands } from "./market";
+import { createTestCliContext } from "../../test-support/cli-context";
+import { createTestDataProvider } from "../../test-support/data-provider";
+import { renderReportCsv } from "../report-tables";
+
+const quote = { symbol: "UNITTEST", price: 100, currency: "USD", change: 0, changePercent: 0, lastUpdated: Date.parse("2026-09-11"),
+  listingExchangeName: "NYSE" };
+const plainText = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/\u00a0/g, " ").replace(/ {2,}/g, " ");
+
+test("ticker news leads with the newest story and keeps only pair headlines for FX", () => {
+  const stories = [
+    { title: "EUR/USD slips", publishedAt: new Date("2026-11-26") },
+    { title: "Lam Research buyback: USD 25 billion; EUR 183 per share", publishedAt: new Date("2026-12-03") },
+    { title: "USD/EUR rises ahead of the decision", publishedAt: new Date("2026-12-02") },
+  ];
+  expect(selectRecentTickerNews(stories)).toEqual([stories[1], stories[2], stories[0]]);
+  expect(selectRecentTickerNews(stories, "EURUSD=X")).toEqual([stories[2], stories[0]]);
+});
+
+const exDate = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
+const dividendFinancials = { symbol: quote.symbol, exchange: "NYSE", quote, quarterlyStatements: [], annualStatements: [], priceHistory: [],
+  fundamentals: { dividendYield: 0.02, dividendRate: 2, dividendYieldBasis: "forward" as const, exDividendDate: exDate } };
+const dividendCases: [string, CorporateActionsData["declaredDividends"], string][] = [
+  ["unconfirmed", undefined, "next distribution"],
+  ["forecast", [{ exDate: "2099-12-01", amount: 0.50 }], "forecast distribution"],
+  ["declared", [{ exDate, amount: 0.50 }], "declared $0.50"],
+];
+
+async function dividendReport(command: "valuation" | "fundamentals", format: "text" | "json", declaredDividends: CorporateActionsData["declaredDividends"]) {
+  const dataProvider = createTestDataProvider({
+    getTickerFinancials: async () => dividendFinancials,
+    getCorporateActions: async (symbol, exchange) => ({ symbol, exchange, currency: "USD", dividends: [], splits: [], earnings: [], declaredDividends }),
+  });
+  const cli = createTestCliContext({ dataProvider }, { format });
+  await marketDataCliCommands.find((entry) => entry.name === command)!.execute([`${quote.symbol}:NYSE`], cli.context);
+  return cli.printed[0]!;
+}
+
+test.each(dividendCases)("valuation text shows the %s basis after reading corporate actions", async (_status, declaredDividends, basis) => {
+  const report = await dividendReport("valuation", "text", declaredDividends);
+  expect(plainText(report.options!.text!(report.result.data))).toContain(`annualized from the ${basis}, ex ${exDate}`);
+});
+
+test.each(dividendCases)("valuation and fundamentals JSON preserve the %s basis", async (status, declaredDividends) => {
+  for (const command of ["valuation", "fundamentals"] as const) {
+    const report = await dividendReport(command, "json", declaredDividends);
+    expect(report.result.data.fundamentals).toMatchObject({ dividendDistributionStatus: status, exDividendDate: exDate, dividendYield: 0.02 });
+  }
+});
+
+// COHR after the 2026-11-27 early close: Gloom Cloud's cap and EV bridge at the 225.25 after-hours print, the close 223.79.
+test("the EV bridge adds the market cap the report shows, a held stale quote's included; a cap in another currency is named apart", () => {
+  const shares = 196_958_669;
+  const extendedCap = Math.round(225.25 * shares);
+  const financials = (fields: Partial<TickerFinancials["quote"] & object> = {}) => ({ symbol: "COHR", exchange: "NYSE", quarterlyStatements: [], annualStatements: [], priceHistory: [],
+    quote: { ...quote, symbol: "COHR", marketState: "POSTPOST" as const, regularClose: 223.79, price: 225.25,
+      lastUpdated: Date.parse("2026-11-27T21:59:58.499Z"), changeSessionDate: "2026-11-27", regularCloseSessionDate: "2026-11-27", ...fields },
+    fundamentals: { sharesOutstanding: shares, marketCap: extendedCap, marketCapCurrency: "USD", enterpriseValue: extendedCap + 4e9 - 1.75e9 + 331.72e6,
+      enterpriseValueCheck: { status: "differs" as const, computed: extendedCap + 4e9 - 1.75e9, source: 51.14e9, balanceSheetDate: "2026-09-30",
+        marketCap: extendedCap, currency: "USD", totalDebt: 4e9, cash: 1.75e9, minorityAndPreferred: 331.72e6 } } });
+  const bridged = "EV 46.66B USD is market cap 44.08B + total debt 4B - cash 1.75B + minority interest and preferred equity 331.72M";
+  for (const stale of [false, true]) {
+    const text = plainText(renderFundamentalsReport(financials({ stale }), "fundamentals"));
+    expect(text).toContain("Market Cap 44.08B USD");
+    expect(text).toContain("Enterprise Value 46.66B USD");
+    expect(text).toContain(bridged);
+    const exported = renderReportCsv(fundamentalsReportTables(financials({ stale }), "fundamentals", { source: "Gloom Cloud", asOf: null, status: "unreported" }));
+    expect(exported).toMatch(/Enterprise Value \(USD\),4665910053\d/);
+  }
+  const other = plainText(renderFundamentalsReport(financials({ currency: "CAD", marketCap: 70e9, stale: true }), "fundamentals"));
+  expect(other).toContain("Market Cap 70B CAD");
+  expect(other).toContain("EV 46.95B USD is market cap 44.36B + total debt 4B");
+  expect(other).toContain("That market cap is in USD, not the 70B CAD the Market Cap row shows.");
+});
+
+test("fundamentals computes profit margin from the displayed trailing income to common shareholders", () => {
+  const quarterlyStatements = [
+    { date: "2026-09-30", period: "Q3", currency: "EUR", totalRevenue: 75.28e9, netIncome: -4.41e9 },
+    { date: "2026-06-30", period: "Q2", currency: "EUR", totalRevenue: 80.60e9, operatingIncome: 2.95e9, netIncome: 1.342e9 },
+    { date: "2026-03-31", period: "Q1", currency: "EUR", totalRevenue: 77.50e9, operatingIncome: 2.98e9, netIncome: 1.443e9 },
+    { date: "2025-12-31", period: "Q4", currency: "EUR", totalRevenue: 83.24e9, operatingIncome: 3.49e9, netIncome: 3.319e9 },
+  ];
+  const vw: TickerFinancials = {
+    symbol: "VOW3", exchange: "XETRA",
+    quote: { ...quote, symbol: "VOW3", currency: "EUR", listingExchangeName: "XETRA" },
+    quarterlyStatements, annualStatements: [], priceHistory: [],
+    fundamentals: {
+      financialCurrency: "EUR", revenue: 316.62e9, netIncome: 1.076e9, netIncomeBasis: "common",
+      operatingMargin: 0.0112, profitMargin: 0.00535,
+      operatingCashFlow: 12e9, freeCashFlow: 5e9,
+      trailingPeriodEnd: "2026-06-30",
+    },
+  };
+  const text = plainText(renderFundamentalsReport(vw, "fundamentals"));
+  expect(text).toContain("Revenue (TTM) 316.62B EUR");
+  expect(text).toContain("Income to Common Shareholders (TTM) 1.08B EUR");
+  expect(text).toContain("Profit Margin 0.34%");
+  expect(text).toContain("TTM figures: the twelve months to 2026-06-30.");
+  expect(text).toContain("Operating Margin 1.12%");
+  expect(text).toContain("Operating Cash Flow (TTM) 12B EUR");
+  expect(text).toContain("Free Cash Flow (TTM) 5B EUR");
+});
+
+test("multi-symbol monthly history keeps forming-bar period-to-date freshness like single-symbol history", async () => {
+  setSystemTime(new Date("2026-12-04T12:00:00Z"));
+  try {
+    const bars = [
+      { date: "2026-11-01", open: 70, high: 75, low: 69, close: 74, volume: 1000 },
+      { date: "2026-12-01", open: 74, high: 76, low: 73, close: 75.5, volume: 500 },
+    ];
+    const dataProvider = createTestDataProvider({
+      getPriceHistory: async () => bars,
+      getQuote: async (symbol) => ({ ...quote, symbol, currency: "EUR", listingExchangeName: "XETRA", exchangeName: "XETRA", lastUpdated: Date.parse("2026-12-04T11:30:00Z") }),
+    });
+    const cli = createTestCliContext({ dataProvider }, { format: "json" });
+    await marketDataCliCommands.find((entry) => entry.name === "history")!.execute(["BMW:XETRA", "MBG:XETRA", "--range", "ALL"], cli.context);
+    const printed = cli.printed[0]!;
+    expect(printed.result.freshness).toMatchObject({
+      periodToDate: { period: "month", through: "2026-12-04" },
+    });
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("quote deduplicates bare-vs-explicit BYMA lines, aligns closed Updated labels, and labels ARS FX official wholesale", async () => {
+  setSystemTime(new Date("2026-12-07T00:40:00Z"));
+  try {
+    const fridayClose = Date.parse("2026-12-04T21:00:00Z");
+    const fridayAh = Date.parse("2026-12-05T00:59:00Z");
+    const quotesByKey: Record<string, TickerFinancials["quote"]> = {
+      YPFD: { symbol: "YPFD", name: "YPF S.A.", price: 5825, currency: "ARS", change: -50, changePercent: -0.85, listingExchangeName: "BYMA", exchangeName: "BYMA", marketState: "CLOSED", regularClose: 5825, changeSessionDate: "2026-12-04", regularCloseSessionDate: "2026-12-04", lastUpdated: fridayClose },
+      "YPFD.BA": { symbol: "YPFD.BA", name: "YPF S.A.", price: 5825, currency: "ARS", change: -50, changePercent: -0.85, listingExchangeName: "BYMA", exchangeName: "BYMA", marketState: "CLOSED", regularClose: 5825, changeSessionDate: "2026-12-04", regularCloseSessionDate: "2026-12-04", lastUpdated: fridayClose },
+      "USDARS=X": { symbol: "USDARS=X", name: "USD/ARS", price: 1622.292, currency: "ARS", change: 1.5, changePercent: 0.09, listingExchangeName: "CCY", exchangeName: "CCY", marketState: "REGULAR", lastUpdated: fridayClose },
+      YPF: { symbol: "YPF", name: "YPF S.A.", price: 33.80, currency: "USD", regularClose: 33.25, regularChange: 0.77, regularChangePercent: 2.37, previousClose: 32.48, change: 1.32, changePercent: 4.05, postMarketPrice: 33.80, postMarketChange: 0.55, postMarketChangePercent: 1.65, listingExchangeName: "NYSE", exchangeName: "NYSE", marketState: "CLOSED", changeSessionDate: "2026-12-04", regularCloseSessionDate: "2026-12-04", lastUpdated: fridayAh },
+      GGAL: { symbol: "GGAL", name: "Grupo Financiero Galicia", price: 48.10, currency: "USD", regularClose: 48.10, regularChange: 0.60, regularChangePercent: 1.26, previousClose: 47.50, change: 0.60, changePercent: 1.26, listingExchangeName: "NASDAQ", exchangeName: "NASDAQ", marketState: "CLOSED", changeSessionDate: "2026-12-04", regularCloseSessionDate: "2026-12-04", lastUpdated: fridayClose },
+    };
+    const dataProvider = createTestDataProvider({
+      getQuotesBatch: async (targets) => targets.map((target) => ({ target, quote: quotesByKey[target.symbol] ?? quotesByKey[target.symbol.split(":")[0]!] ?? null })),
+      getQuote: async (symbol) => quotesByKey[symbol] ?? quotesByKey[symbol.split(":")[0]!]!,
+      search: async (query) => query === "YPFD" ? [{ providerId: "test", symbol: "YPFD", name: "YPF S.A.", exchange: "BYMA", currency: "ARS", type: "Common Stock" }] : [],
+    });
+
+    // Bare YPFD + YPFD.BA + YPFD:BYMA collapse to one row after quote resolution.
+    const dupCli = createTestCliContext({ dataProvider }, { format: "text" });
+    await marketDataCliCommands.find((entry) => entry.name === "quote")!.execute(["YPFD", "YPFD.BA", "YPFD:BYMA"], dupCli.context);
+    const dupOut = dupCli.printed[0]!;
+    expect(dupOut.result.data).toHaveLength(1);
+    expect(dupOut.result.warnings?.join("\n")).toContain("quoted once");
+
+    // Closed US stocks with and without AH prints share the same "Fri 4 Dec close" Updated basis, and ARS FX flags official wholesale.
+    const usCli = createTestCliContext({ dataProvider }, { format: "text" });
+    await marketDataCliCommands.find((entry) => entry.name === "quote")!.execute(["YPF", "GGAL", "USDARS=X"], usCli.context);
+    const usOut = usCli.printed[0]!;
+    const rows = usOut.options!.rows!(usOut.result.data) as Array<{ symbol: string; nominalLabel?: string }>;
+    expect(rows.find((row) => row.symbol === "YPF")?.nominalLabel).toBe("Fri 4 Dec close");
+    expect(rows.find((row) => row.symbol === "GGAL")?.nominalLabel).toBe("Fri 4 Dec close");
+    expect(usOut.result.warnings).toContain("ARS rate is the official wholesale rate.");
+
+    // Cross-currency ARS FX (fx SGD/ARS) labels the ARS official wholesale rate in text and JSON.
+    const fxQuotes: Record<string, TickerFinancials["quote"]> = {
+      "USDSGD=X": { symbol: "USDSGD=X", name: "USD/SGD", price: 1.34, currency: "SGD", change: 0, changePercent: 0, listingExchangeName: "CCY", exchangeName: "CCY", marketState: "REGULAR", lastUpdated: fridayClose },
+      "USDARS=X": { symbol: "USDARS=X", name: "USD/ARS", price: 1622.292, currency: "ARS", change: 0, changePercent: 0, listingExchangeName: "CCY", exchangeName: "CCY", marketState: "REGULAR", lastUpdated: fridayClose },
+    };
+    const fxProvider = createTestDataProvider({
+      getQuotesBatch: async (targets) => targets.map((target) => ({ target, quote: fxQuotes[target.symbol] ?? null })),
+      getExchangeRate: async (code) => (code === "SGD" ? 1 / 1.34 : code === "ARS" ? 1 / 1622.292 : 1),
+    });
+    const fxCli = createTestCliContext({ dataProvider: fxProvider, config: { baseCurrency: "USD" } }, { format: "text" });
+    await marketDataCliCommands.find((entry) => entry.name === "fx")!.execute(["SGD/ARS"], fxCli.context);
+    const fxOut = fxCli.printed[0]!;
+    expect(plainText(fxOut.options!.text!(fxOut.result.data))).toContain("ARS official wholesale rate");
+    expect(fxOut.result.data[0]).toMatchObject({ spotKind: "official wholesale" });
+  } finally {
+    setSystemTime();
+  }
+});

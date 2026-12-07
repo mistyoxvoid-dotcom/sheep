@@ -1,0 +1,94 @@
+import type { Quote, QuoteIntradayBar } from "../../../types/financials";
+import type { QuoteSessionState } from "../../../market-data/market/status";
+import { isFxMarketOpen } from "../../../utils/fx-market-hours";
+import { quoteFreshnessFields } from "./report-freshness";
+
+/** The venue FX pairs trade on, so a report can place the FX market. */
+const FX_VENUE = "CCY";
+
+/**
+ * One rate in the fields a report reads to date it: when it was observed, whether it is live or
+ * delayed (and by how much), whether it is stale, and where its market stands.
+ */
+export type FxRateObservation = {
+  currency: string;
+  /** ISO time of the observation; absent when the rate carries none. */
+  quoteTime?: string;
+  dataSource?: "live" | "delayed";
+  delayMinutes?: number;
+  stale: boolean;
+  sessionExchange: string;
+  marketState: QuoteSessionState;
+};
+
+/**
+ * What a loaded exchange rate says about its timing: a query entry, or a
+ * cached value (with its `refreshError` as `error`).
+ */
+export interface FxRateTiming {
+  asOf?: number;
+  staleAt?: number | null;
+  error?: unknown;
+  /** How far the snapshot runs behind the market, as the data service states it; 0 is real-time. */
+  delayMinutes?: number;
+  /** The pair's bar the rate is the close of, when the data service took one over a print that had stopped behind it. */
+  intradayBar?: QuoteIntradayBar;
+  /** Why a stale rate stands, as the data service states it. */
+  staleReason?: string;
+}
+
+function isoTime(time: number | undefined | null): string | undefined {
+  return time != null && Number.isFinite(time) ? new Date(time).toISOString() : undefined;
+}
+
+/**
+ * The observation behind each rate, except USD (the base, observed nowhere) and a currency with no
+ * usable rate (drawn as a dash).
+ */
+export function fxRateObservations(
+  currencies: readonly string[],
+  rates: ReadonlyMap<string, number>,
+  read: (currency: string) => { entry?: FxRateTiming | null; legQuote?: Quote | null },
+  now = Date.now(),
+): FxRateObservation[] {
+  return [...new Set(currencies)].flatMap((currency) => {
+    if (currency === "USD") return [];
+    const rate = rates.get(currency);
+    if (rate == null || !Number.isFinite(rate) || rate <= 0) return [];
+    const { entry, legQuote } = read(currency);
+    const fields = legQuote ? quoteFreshnessFields(legQuote, now) : null;
+    const entryStale = entry?.error != null || (entry?.staleAt != null && entry.staleAt <= now);
+    const quoteTime = isoTime(entry?.asOf ?? legQuote?.lastUpdated);
+    const delayMinutes = fields ? fields.delayMinutes : entry?.delayMinutes;
+    return [{
+      currency,
+      ...(quoteTime ? { quoteTime } : {}),
+      dataSource: fields?.dataSource ?? (!fields && entry?.delayMinutes === 0 ? "live" : "delayed"),
+      ...(delayMinutes ? { delayMinutes } : {}),
+      stale: entryStale || fields?.stale === true,
+      sessionExchange: fields?.sessionExchange ?? FX_VENUE,
+      marketState: fields?.marketState ?? (isFxMarketOpen(now) ? "REGULAR" : "CLOSED"),
+    }];
+  });
+}
+
+/**
+ * The one observation a pair is when it is crossed from its legs' rates: as old as its oldest dated
+ * leg, as held back as its most delayed leg (live only when every leg is), and stale when any leg is.
+ */
+export function fxPairObservation(legs: readonly FxRateObservation[]): FxRateObservation | null {
+  const first = legs[0];
+  if (!first) return null;
+  // ISO instants in UTC sort as the times they are.
+  const oldest = legs.flatMap((leg) => leg.quoteTime ?? []).sort()[0];
+  const delay = Math.max(0, ...legs.map((leg) => leg.delayMinutes ?? 0));
+  return {
+    currency: first.currency,
+    ...(oldest ? { quoteTime: oldest } : {}),
+    dataSource: legs.every((leg) => leg.dataSource === "live") ? "live" : "delayed",
+    ...(delay > 0 ? { delayMinutes: delay } : {}),
+    stale: legs.some((leg) => leg.stale),
+    sessionExchange: first.sessionExchange,
+    marketState: first.marketState,
+  };
+}

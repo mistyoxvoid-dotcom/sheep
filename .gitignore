@@ -1,0 +1,21 @@
+# scratch used to verify Sheep: throwaway profiles, a pristine upstream clone, a hostile plugin
+.verify/
+
+# dependencies
+node_modules/
+
+# build output
+fork/dist/
+fork/build/
+fork/artifacts/
+plugin/dist/
+
+# local profiles and caches that must never be committed
+.gloomberb/
+.gloomberb-cache.db
+*.log
+.DS_Store
+
+# bun build scratch
+*.bun-build
+fork/.*.bun-build

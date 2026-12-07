@@ -1,0 +1,199 @@
+import type {
+  ASKGConversationSummary,
+  ASKGTransport,
+} from "../../../../api-client/askg";
+import type { PluginPersistence } from "../../../../types/plugin";
+import { logFailure } from "../../../../utils/log-failure";
+import { SidebarWidthSnapshotStore } from "../../shared/snapshot-store";
+
+const WIDTH_STATE_KEY = "askg-sidebar-width";
+
+interface ASKGConversationListSnapshot {
+  conversations: ASKGConversationSummary[];
+  loading: boolean;
+  /** Set when the last refresh failed; the list keeps its previous rows. */
+  error: string | null;
+  loaded: boolean;
+  /** Width in cells the person dragged the sidebar to; null follows the pane. */
+  width: number | null;
+}
+
+const EMPTY: ASKGConversationListSnapshot = {
+  conversations: [],
+  loading: false,
+  error: null,
+  loaded: false,
+  width: null,
+};
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : "Conversations unavailable.";
+}
+
+/** The conversations the sidebar lists, and how wide it was dragged. */
+class ASKGConversationListStore extends SidebarWidthSnapshotStore<ASKGConversationListSnapshot> {
+  private transport: ASKGTransport | null = null;
+  private inFlight: Promise<void> | null = null;
+  private openConversationId: string | null = null;
+
+  constructor() {
+    super(EMPTY, WIDTH_STATE_KEY);
+  }
+
+  attach(persistence: PluginPersistence): void {
+    this.persistence = persistence;
+    this.update({ width: this.readPersistedWidth(persistence) });
+  }
+
+  /** The pane installs its transport, so the store never reaches for a global. */
+  useTransport(transport: ASKGTransport): void {
+    this.transport = transport;
+  }
+
+  /** Reloads the list and returns nothing: a failure lands in `error`, and the rows already listed stay. */
+  refresh(): void {
+    this.refreshAndWait().catch(logFailure("cloud.askg.conversations", "Refresh the conversation list failed"));
+  }
+
+  /** The same reload for a caller that waits on it. */
+  refreshAndWait(): Promise<void> {
+    if (this.inFlight) return this.inFlight;
+    const transport = this.transport;
+    if (!transport) return Promise.resolve();
+    this.update({ loading: true });
+    const request = transport
+      .listConversations()
+      .then((conversations) => {
+        this.update({
+          conversations,
+          loading: false,
+          error: null,
+          loaded: true,
+        });
+      })
+      .catch((error: unknown) => {
+        // The rows already on screen are still the best answer available.
+        this.update({ loading: false, error: describeError(error) });
+      })
+      .finally(() => {
+        if (this.inFlight === request) this.inFlight = null;
+      });
+    this.inFlight = request;
+    return request;
+  }
+
+  /** Reloads only once, for a pane that just mounted. */
+  ensureLoaded(): void {
+    if (this.snapshot.loaded || this.inFlight) return;
+    this.refresh();
+  }
+
+  async rename(id: string, title: string | null): Promise<void> {
+    const transport = this.transport;
+    if (!transport) return;
+    // Optimistic: the row reads as renamed while the request is open, and a
+    // refusal is corrected by the refresh that follows.
+    this.replace(id, (conversation) => ({ ...conversation, title }));
+    try {
+      const renamed = await transport.renameConversation(id, title);
+      if (renamed) this.replace(id, () => renamed);
+      else this.remove(id);
+    } catch (error) {
+      this.update({ error: describeError(error) });
+      this.refresh();
+    }
+  }
+
+  async delete(id: string): Promise<void> {
+    const transport = this.transport;
+    if (!transport) return;
+    if (this.openConversationId === id) this.openConversationId = null;
+    const previous = this.snapshot.conversations;
+    this.remove(id);
+    try {
+      await transport.deleteConversation(id);
+    } catch (error) {
+      this.update({ conversations: previous, error: describeError(error) });
+    }
+  }
+
+  /**
+   * Folds a conversation the pane just learned about into the list without waiting for a round trip, so
+   * a first question appears in the sidebar as soon as it is asked.
+   */
+  note(id: string, title: string | null, at = new Date().toISOString()): void {
+    const existing = this.snapshot.conversations.some(
+      (conversation) => conversation.id === id,
+    );
+    if (existing) {
+      this.replace(id, (conversation) => (
+        conversation.title ? conversation : { ...conversation, title }
+      ));
+      return;
+    }
+    this.update({
+      conversations: [
+        {
+          id,
+          title,
+          messageCount: 0,
+          lastMessageAt: at,
+          createdAt: at,
+          updatedAt: at,
+        },
+        ...this.snapshot.conversations,
+      ],
+    });
+  }
+
+  /** The conversation an Ask Gloom pane last showed. */
+  rememberOpen(id: string | null): void {
+    this.openConversationId = id;
+  }
+
+  rememberedOpen(): string | null {
+    const id = this.openConversationId;
+    if (!id) return null;
+    // A conversation deleted since is not brought back.
+    if (this.snapshot.loaded && !this.snapshot.conversations.some((conversation) => conversation.id === id)) return null;
+    return id;
+  }
+
+  /** Test hook: drops the persisted handle, the transport and the rows. */
+  reset(): void {
+    this.persistence = null;
+    this.transport = null;
+    this.inFlight = null;
+    this.openConversationId = null;
+    this.snapshot = EMPTY;
+  }
+
+  private replace(
+    id: string,
+    patch: (conversation: ASKGConversationSummary) => ASKGConversationSummary,
+  ): void {
+    const conversations = this.snapshot.conversations.map((conversation) =>
+      conversation.id === id ? patch(conversation) : conversation,
+    );
+    this.update({ conversations });
+  }
+
+  private remove(id: string): void {
+    this.update({
+      conversations: this.snapshot.conversations.filter(
+        (conversation) => conversation.id !== id,
+      ),
+    });
+  }
+}
+
+export const askgConversationListStore = new ASKGConversationListStore();
+
+/** What a row with no title of its own is called. */
+const UNTITLED_ASKG_CONVERSATION = "New conversation";
+
+export function askgConversationLabel(
+  conversation: ASKGConversationSummary,
+): string {
+  return conversation.title?.trim() || UNTITLED_ASKG_CONVERSATION;
+}

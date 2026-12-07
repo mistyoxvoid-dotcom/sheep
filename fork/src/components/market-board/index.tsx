@@ -1,0 +1,226 @@
+import { MISSING_VALUE } from "../../utils/format";
+import { useMemo, useState, type ReactNode } from "react";
+import { useThemeColors } from "../../theme/theme-context";
+import type { PricePoint } from "../../types/financials";
+import { Box, useUiCapabilities } from "../../ui";
+import { compareSortValues, nextHeaderSort, type SortPreference } from "../../utils/sort-values";
+import { DataTableStackView } from "../data-table/stack-view";
+import { PriceSparkline } from "../price-sparkline/view";
+import { PaneStatusBody, StatGrid, statGridRows, type DataTableColumn, type DataTableCell, type StatItem } from "../ui";
+import { withCountryFlag, withFlagRoom } from "../ui/country-flag";
+import { formatDay } from "../ui/day-cell";
+import { getTableWidth } from "../ui/table-layout";
+
+export interface MarketBoardRow {
+  id: string;
+  label: string;
+  /** Secondary name shown beside the label, such as the instrument a jurisdiction sets. */
+  labelDetail?: string;
+  /**
+   * The country the row is (a jurisdiction, a sovereign), as a code or a
+   * name: its flag leads the label on the desktop and the web.
+   */
+  country?: string | null;
+  value: number | null;
+  valueText: string;
+  change: number | null;
+  changeText: string;
+  /** Date of the displayed move, independent from the latest observation. */
+  changeAsOf?: string | null;
+  percentile: number | null;
+  percentileText?: string;
+  asOf: string | null;
+  asOfText?: string;
+  history: PricePoint[];
+  /**
+   * Stale and partial rows carry a word beside their date: `stale` (in the warning colour) for an
+   * observation too old to be the market now, `so far` for a day still trading, whose figures will move until it ends.
+   */
+  status?: "available" | "stale" | "partial" | "unavailable";
+  /**
+   * Which way a move is bad news when `signedChange` colours it: a spread
+   * widening is "up"; a price falling is "down", the default.
+   */
+  adverseMove?: "up" | "down";
+}
+
+/** The colour of a signed move: red when it goes the `adverse` way. */
+export function signedMoveColor(
+  change: number | null | undefined,
+  adverse: "up" | "down" = "down",
+  palette: { positive: string; negative: string; textMuted: string },
+): string {
+  if (change == null || change === 0 || !Number.isFinite(change)) return palette.textMuted;
+  return (change > 0) === (adverse === "up") ? palette.negative : palette.positive;
+}
+
+export interface MarketBoardStackProps<T extends MarketBoardRow> {
+  rows: T[];
+  width: number;
+  height: number;
+  focused: boolean;
+  selectedId: string | null;
+  onSelectedIdChange: (id: string) => void;
+  openId: string | null;
+  onOpenIdChange: (id: string | null) => void;
+  renderDetail: (row: T) => ReactNode;
+  /** Domain-specific interval, such as 1D or previous published observation. */
+  changeLabel?: string;
+  valueWidth?: number;
+  labelWidth?: number;
+  /** Header over the row names; defaults to INSTRUMENT. */
+  labelHeader?: string;
+  /** Header over `labelDetail`, shown when any row carries one. */
+  labelDetailHeader?: string;
+  labelDetailWidth?: number;
+  valueLabel?: string;
+  percentileLabel?: string;
+  asOfWidth?: number;
+  /** Colour the change by sign. Off by default: a rate moving up is not good news. */
+  signedChange?: boolean;
+  extraColumns?: Array<{ column: DataTableColumn; sortValue: (row: T) => string | number | null; renderCell: (row: T) => DataTableCell }>;
+  /** Content above the board. */
+  rootBefore?: ReactNode | ((board: { columns: readonly DataTableColumn[] }) => ReactNode);
+  emptyTitle?: string;
+  /** What concerns one row (it has no figure, its figure is old), under the board while it is selected (DataTableView `rowNote`). */
+  rowNote?: (row: T) => string | null;
+}
+
+/**
+ * What a board gives up, in order, when the pane is too narrow for it: the second label, the
+ * sparkline, the as-of year, then the change date, the percentile, the pane's own extra columns and the change.
+ */
+const FIT_STEPS = ["labelDetail", "history", "shortAsOf", "changeAsOf", "percentile", "extra", "change"] as const;
+/** The narrowest the name column gives way to in a board too narrow for every column. */
+const MIN_GROW_WIDTH = 10;
+/** Narrower still, once only the name, the value and its date are left, so those two stay whole. */
+const MIN_LABEL_WIDTH = 6;
+/** The columns a board always has; any other is a pane's extra one. */
+const BOARD_COLUMN_IDS = new Set(["label", "labelDetail", "value", "change", "changeAsOf", "percentile", "history", "asOf"]);
+/** An as-of date without its year ("17 Sep"). */
+const SHORT_AS_OF_WIDTH = 6;
+/** The word a stale or partial row's date carries, with its space: "17 Sep 2026 stale", "19 Oct 2026 so far". */
+const STATUS_WORDS: Partial<Record<NonNullable<MarketBoardRow["status"]>, string>> = { stale: " stale", partial: " so far" };
+
+/** Fit the board to the pane rather than cut its right edge mid-value. */
+function fitBoardColumns(candidates: DataTableColumn[], width: number, wordWidth: number): { columns: DataTableColumn[]; shortAsOf: boolean } {
+  const withAsOfWidth = (list: DataTableColumn[], asOfWidth: number | null) => asOfWidth === null
+    ? list
+    : list.map((column) => column.id === "asOf" ? { ...column, width: asOfWidth } : column);
+  let columns = candidates;
+  let shortAsOf = false;
+  for (const step of FIT_STEPS) {
+    if (getTableWidth(columns) <= width) break;
+    if (step === "shortAsOf") {
+      shortAsOf = true;
+      columns = withAsOfWidth(columns, SHORT_AS_OF_WIDTH + wordWidth);
+    } else if (step === "extra") {
+      columns = columns.filter((column) => BOARD_COLUMN_IDS.has(column.id));
+    } else {
+      columns = columns.filter((column) => column.id !== step);
+    }
+  }
+  // Dropping a column after the dates were shortened may leave room for the year again.
+  const fullAsOf = candidates.find((column) => column.id === "asOf")?.width ?? null;
+  if (shortAsOf && getTableWidth(withAsOfWidth(columns, fullAsOf)) <= width) {
+    shortAsOf = false;
+    columns = withAsOfWidth(columns, fullAsOf);
+  }
+  // The detail name, when it survives, is the column that grows, and the one
+  // that gives way when the board is still too wide, so the date and its word are never cut.
+  const growId = columns.some((column) => column.id === "labelDetail") ? "labelDetail" : "label";
+  const excess = Math.max(0, getTableWidth(columns) - width);
+  const floor = columns.length <= 3 ? MIN_LABEL_WIDTH : MIN_GROW_WIDTH;
+  return {
+    columns: columns.map((column) => column.id === growId
+      ? { ...column, width: Math.max(Math.min(floor, column.width), column.width - excess), flexGrow: 1 } : column),
+    shortAsOf,
+  };
+}
+
+/** Funding, policy, volume and price boards share sorting, date context,
+ * native sparklines, stable selection and a mouse/keyboard detail stack. */
+export function MarketBoardStack<T extends MarketBoardRow>({ rows, width, height, focused,
+  selectedId, onSelectedIdChange, openId, onOpenIdChange, renderDetail, changeLabel = "1D", valueWidth = 12,
+  labelWidth = 18, labelHeader = "INSTRUMENT", labelDetailHeader = "DETAIL", labelDetailWidth = 22, valueLabel = "LEVEL", percentileLabel = "PCTL 1Y", asOfWidth = 11, signedChange = false, extraColumns,
+  rootBefore, emptyTitle = "No observations.", rowNote }: MarketBoardStackProps<T>) {
+  const colors = useThemeColors();
+  // A board of countries leads each name with its flag where one is drawn.
+  const flagged = useUiCapabilities().nativePaneChrome === true && rows.some((row) => row.country !== undefined);
+  const [sort, setSort] = useState<SortPreference<string>>({ columnId: null, direction: "asc" });
+  const items = useMemo(() => sort.columnId ? [...rows].sort((a, b) => {
+    const key = sort.columnId as "label" | "labelDetail" | "value" | "change" | "percentile" | "asOf" | "changeAsOf";
+    const extra = extraColumns?.find((item) => item.column.id === sort.columnId);
+    const left = extra ? extra.sortValue(a) : a[key], right = extra ? extra.sortValue(b) : b[key];
+    return compareSortValues(left, right, sort.direction);
+  }) : rows, [rows, sort, extraColumns]);
+  const open = rows.find((row) => row.id === openId);
+  // A stale or partial row's date carries a word, so the column has room for both and the date is never cut.
+  const wordWidth = Math.max(0, ...rows.map((row) => (row.status ? STATUS_WORDS[row.status]?.length : 0) ?? 0));
+  const { columns, shortAsOf } = fitBoardColumns([
+    withFlagRoom({ id: "label", label: labelHeader, width: labelWidth, align: "left" }, flagged),
+    ...(rows.some((row) => row.labelDetail !== undefined)
+      ? [{ id: "labelDetail", label: labelDetailHeader, width: labelDetailWidth, align: "left" as const }] : []),
+    { id: "value", label: valueLabel, width: valueWidth, align: "right" },
+    { id: "change", label: changeLabel, width: 10, align: "right" },
+    ...(rows.some((row) => row.changeAsOf !== undefined) ? [{ id: "changeAsOf", label: "LAST CHANGE", width: 11, align: "left" as const }] : []),
+    ...(extraColumns?.map((item) => item.column) ?? []),
+    { id: "percentile", label: percentileLabel, width: 8, align: "right" },
+    { id: "history", label: "1Y", width: 14, align: "left" },
+    { id: "asOf", label: "AS OF", width: asOfWidth + wordWidth, align: "left" },
+  ], width, wordWidth);
+  const renderCell = (row: T, column: DataTableColumn): DataTableCell => {
+    const extra = extraColumns?.find((item) => item.column.id === column.id);
+    if (extra) return extra.renderCell(row);
+    const muted = row.status === "unavailable" ? colors.textDim : colors.text;
+    if (column.id === "label") return withCountryFlag({ text: row.label, color: muted }, row.country, flagged);
+    if (column.id === "labelDetail") return { text: row.labelDetail ?? "", color: colors.textMuted };
+    if (column.id === "value") return { text: row.valueText, color: muted };
+    if (column.id === "change") return { text: row.changeText,
+      color: signedChange ? signedMoveColor(row.change, row.adverseMove, colors) : colors.textMuted };
+    if (column.id === "changeAsOf") return { text: formatDay(row.changeAsOf), ...(row.changeAsOf ? { value: row.changeAsOf } : {}), color: colors.textDim };
+    if (column.id === "percentile") return { text: row.percentileText ?? row.percentile?.toFixed(0) ?? MISSING_VALUE, color: row.percentile != null && (row.percentile <= 10 || row.percentile >= 90) ? colors.warning : colors.textMuted };
+    if (column.id === "history") return { text: "", content: <PriceSparkline priceHistory={row.history} width={column.width} period="1Y" trend="neutral" /> };
+    // A day is written day first, as every table writes one; a row's own wording of it (a gas day "est") is kept.
+    const asOfText = row.asOfText ?? formatDay(row.asOf, shortAsOf ? "no-year" : "full");
+    // A narrow board drops the year; the export keeps the full date. The word
+    // stays with the color, so a stale row is not color alone.
+    const word = row.status ? STATUS_WORDS[row.status] ?? "" : "";
+    return { text: `${asOfText}${word}`, ...(row.asOf ? { value: row.asOf } : {}),
+      color: row.status === "stale" ? colors.warning : colors.textDim };
+  };
+  return <DataTableStackView columns={columns} items={items} getItemKey={(row) => row.id} renderCell={renderCell}
+    focused={focused} selection={{ kind: "id", selectedId, getId: (row) => row.id, onChange: onSelectedIdChange }}
+    onActivate={(row) => onOpenIdChange(row.id)} detailOpen={!!open} onBack={() => onOpenIdChange(null)}
+    detailTitle={open?.label} detailContent={open ? renderDetail(open) : null}
+    sortable isColumnSortable={(column) => column.id !== "history"}
+    sortColumnId={sort.columnId} sortDirection={sort.direction} onHeaderClick={(id) => {
+      if (id !== "history") setSort((current) => nextHeaderSort(current, id));
+    }} rootWidth={width} rootHeight={Math.max(3, height)} rootBefore={typeof rootBefore === "function" ? rootBefore({ columns }) : rootBefore}
+    freezeFirstColumn emptyStateTitle={emptyTitle} {...(rowNote ? { rowNote: (row: T) => rowNote(row) } : {})} />;
+}
+
+export interface StatChartDetailProps {
+  items: StatItem[];
+  width: number;
+  height: number;
+  /** Nothing to chart; the body says so under the figures instead. */
+  empty: boolean;
+  emptySubject: string;
+  emptyTitle: string;
+  /** The history chart, given the rows the figures leave it. */
+  renderChart: (height: number) => ReactNode;
+}
+
+/** An opened board row: its figures over a chart of its history. */
+export function StatChartDetail({ items, width, height, empty, emptySubject, emptyTitle, renderChart }: StatChartDetailProps) {
+  return (
+    <Box flexDirection="column" width={width} height={height}>
+      {/* A figure wraps only into rows the chart's least leaves, so the detail never spills. */}
+      <StatGrid items={items} width={width} maxLines={height - 3} />
+      <PaneStatusBody empty={empty} subject={emptySubject} emptyTitle={emptyTitle}>
+        {renderChart(Math.max(3, height - statGridRows(items, width, undefined, { maxLines: height - 3 })))}
+      </PaneStatusBody>
+    </Box>
+  );
+}

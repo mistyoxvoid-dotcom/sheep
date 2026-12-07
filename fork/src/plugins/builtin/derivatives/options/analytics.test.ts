@@ -1,0 +1,674 @@
+import { expect, test } from "bun:test";
+import type { OptionContract, OptionsChain, PricePoint } from "../../../../types/financials";
+import { valueOption } from "../../shared/volatility";
+import { getExtendedSessionDisplay } from "../../../../market-data/market/status";
+import { createTestQuote } from "../../../../test-support/data-provider";
+import { draftFromParams } from "../options-calculator/model";
+import { optionsHeadless } from "./headless";
+import { createTestDataProvider } from "../../../../test-support/data-provider";
+import { createDefaultConfig } from "../../../../types/config";
+import type { HeadlessPaneContext, HeadlessPaneLoadArgs } from "../../../../types/headless";
+import { titleCase } from "../../../../components/ui/header-case";
+import { buildChainCalcParams } from "./calc-seed";
+import { latestOptionSpot, modelSpotStamp, optionChainValuationTime, optionModelSpot, vixOptionModelSpot } from "./model-spot";
+import { isStaleOptionLast } from "./market-reference";
+import {
+  calculateOptionGreeks,
+  calculateOptionsSummary,
+  historicalVolatility30d,
+  ivSolvedNote,
+  IV_UNSOLVED_NOTE,
+  solveChainVolatilities,
+  type ChainVolatilities,
+} from "./analytics";
+
+const NO_VOLS: ChainVolatilities = { valuationTime: 0, byStrike: new Map(), filled: new Set(), forwards: new Map() };
+
+test("options share the after-hours print during the closed span before pre-market", () => {
+  const quote = createTestQuote({ symbol: "ETHA", exchangeName: "NASDAQ", marketState: "PREPRE",
+    regularClose: 36.45, regularCloseSessionDate: "2026-12-03", price: 36.39,
+    lastUpdated: Date.parse("2026-12-04T00:58:00Z") });
+  expect(getExtendedSessionDisplay(quote)).toMatchObject({ session: "POST", price: 36.39 });
+  expect(latestOptionSpot(quote)).toEqual({ session: "after hours", price: 36.39 });
+  expect(latestOptionSpot({ ...quote, marketState: "REGULAR" }).session).toBeNull();
+});
+
+test("a zero-volume Last well outside either side of the book is stale", () => {
+  expect(isStaleOptionLast({ lastPrice: 0.68, volume: 0, bid: 10.25, ask: 11.6 })).toBe(true);
+  expect(isStaleOptionLast({ lastPrice: 5.12, volume: 0, bid: 1.49, ask: 2.7 })).toBe(true);
+});
+
+test("a Last in or near the book is not stale", () => {
+  const tightBook = { volume: 0, bid: 1, ask: 1.02 };
+  expect(isStaleOptionLast({ ...tightBook, lastPrice: 1.01 })).toBe(false);
+  expect(isStaleOptionLast({ ...tightBook, lastPrice: 1.03 })).toBe(false);
+  expect(isStaleOptionLast({ ...tightBook, ask: 1, lastPrice: 0.99 })).toBe(false);
+  expect(isStaleOptionLast({ lastPrice: 10, volume: 0, bid: 10.25, ask: 11.6 })).toBe(false);
+});
+
+test("a stale Last requires zero session volume and a bid", () => {
+  const book = { lastPrice: 5.12, volume: 0, bid: 1.49, ask: 2.7 };
+  expect(isStaleOptionLast({ ...book, volume: 1 })).toBe(false);
+  expect(isStaleOptionLast({ ...book, bid: 0, ask: 2 })).toBe(false);
+});
+
+function contract(
+  strike: number,
+  impliedVolatility: number,
+  volume: number,
+  openInterest: number,
+): OptionContract {
+  return {
+    contractSymbol: String(strike),
+    strike,
+    currency: "USD",
+    lastPrice: 1,
+    change: 0,
+    percentChange: 0,
+    volume,
+    openInterest,
+    bid: 0.95,
+    ask: 1.05,
+    impliedVolatility,
+    inTheMoney: false,
+    expiration: Date.UTC(2027, 0, 15) / 1000,
+    lastTradeDate: 0,
+  };
+}
+
+/** Exchange sessions: weekdays from Thursday 1 January 2026, so HV30 annualizes at 252. */
+const sessionDate = (index: number) => new Date(Date.UTC(2026, 0, 1 + index + 2 * Math.floor((index + 3) / 5)));
+
+function priceHistory(): PricePoint[] {
+  const points: PricePoint[] = [{ date: sessionDate(0), close: 100 }];
+  for (let index = 0; index < 30; index += 1) {
+    points.push({
+      date: sessionDate(index + 1),
+      close: points.at(-1)!.close * Math.exp(index % 2 === 0 ? 0.01 : -0.01),
+    });
+  }
+  return points;
+}
+
+test("annualizes the latest 30 daily log returns, including persisted dates", () => {
+  const expected = Math.sqrt((30 * 0.01 ** 2 / 29) * 252);
+  expect(historicalVolatility30d(priceHistory())).toBeCloseTo(expected, 10);
+  expect(historicalVolatility30d(priceHistory().map((point) => ({
+    ...point,
+    date: point.date.toISOString() as unknown as Date,
+  })))).toBeCloseTo(expected, 10);
+  expect(historicalVolatility30d(priceHistory().slice(1))).toBeNull();
+});
+
+test("summarizes the selected expiration without presenting it as whole-chain volume", () => {
+  const chain: OptionsChain = {
+    underlyingSymbol: "AAPL",
+    expirationDates: [Date.UTC(2027, 0, 15) / 1000],
+    calls: [contract(100, 0.2, 100, 200), contract(105, 0.3, 200, 400)],
+    puts: [contract(100, 0.22, 150, 180), contract(105, 0.4, 300, 420)],
+  };
+  const summary = calculateOptionsSummary(chain, 101, priceHistory(), { valuationTime: 0, byStrike: new Map([[100, 0.21], [105, 0.3]]), filled: new Set(), forwards: new Map() });
+
+  expect(summary.atmImpliedVolatility).toBeCloseTo(0.21, 10);
+  expect(summary.expirationVolume).toBe(750);
+  expect(summary.putCallVolumeRatio).toBe(1.5);
+  expect(summary.putCallOpenInterestRatio).toBe(1);
+  expect(summary.impliedHistoricalRatio).toBeCloseTo(
+    summary.atmImpliedVolatility! / summary.historicalVolatility30d!,
+    10,
+  );
+});
+
+// A same-day expiry priced on calendar time, as OVDV and the pricer value it.
+// The vendor IVs (trading-time basis, and a 1e-5 placeholder) must not leak in.
+test("solves one calendar-time IV per strike from midpoints and ignores vendor IVs", () => {
+  const expiration = Date.UTC(2026, 8, 23) / 1000;
+  const now = Date.UTC(2026, 8, 23, 16, 0); // 12:00 ET, four hours to the close
+  const days = 4 / 24;
+  const spot = 769;
+  const price = (side: "call" | "put", strike: number) => valueOption({ side, spot, strike,
+    daysToExpiry: days, rate: 0.04, volatility: 0.14, dividendYield: 0.04 }).price;
+  const quoted = (side: "call" | "put", strike: number, vendorIv: number): OptionContract => {
+    const mid = price(side, strike);
+    return { ...contract(strike, vendorIv, 10, 10), expiration, bid: mid - 0.005, ask: mid + 0.005 };
+  };
+  const strikes = [760, 767, 768, 769, 770, 771, 772];
+  const chain: OptionsChain = { underlyingSymbol: "SPY", expirationDates: [expiration], asOf: new Date(now).toISOString(),
+    calls: strikes.map((strike) => quoted("call", strike, 0.06)),
+    puts: [...strikes.map((strike) => quoted("put", strike, strike === 772 ? 1e-5 : 0.06)),
+      // Deep in the money, quoted under intrinsic, with no bid on the call: no time value left.
+      { ...contract(785, 1e-5, 10, 10), expiration, bid: 15.9, ask: 15.95 }],
+  };
+  chain.calls.push({ ...contract(785, 0, 10, 10), expiration, bid: 0, ask: 0.01 });
+
+  const volatilities = solveChainVolatilities(chain, spot, 0, now);
+  for (const strike of strikes.slice(1)) expect(volatilities.byStrike.get(strike)!).toBeCloseTo(0.14, 2);
+  // Out-of-the-money quotes inside the tick: the wing reads off its solved neighbour,
+  // not a zero volatility forced by the in-the-money spread.
+  expect(volatilities.byStrike.get(760)).toBe(volatilities.byStrike.get(767));
+  expect(volatilities.byStrike.get(785)).toBe(volatilities.byStrike.get(772));
+  // Those two are read off a neighbour, not solved from a quote, and the solved strikes are not marked.
+  expect([...volatilities.filled].sort()).toEqual([760, 785]);
+  expect(calculateOptionsSummary(chain, spot, [], volatilities).atmImpliedVolatility).toBeCloseTo(0.14, 2);
+
+  // Parity: equal gamma, and put delta = call delta - 1 at the same strike.
+  const greeks = (strike: number, side: "call" | "put") => calculateOptionGreeks(
+    (side === "call" ? chain.calls : chain.puts).find((c) => c.strike === strike), side, spot, 0, volatilities);
+  const [call772, put772] = [greeks(772, "call")!, greeks(772, "put")!];
+  expect(put772.gamma).toBeCloseTo(call772.gamma, 10);
+  expect(put772.delta).toBeCloseTo(call772.delta - 1, 10);
+  expect(put772.delta).toBeGreaterThan(-0.95);
+  // The two-sided put keeps its Greeks; the call nobody bids shows none.
+  expect(greeks(785, "put")!.delta).toBeLessThan(greeks(772, "put")!.delta);
+  expect(greeks(785, "put")!.delta).toBeCloseTo(-1, 4);
+  expect(greeks(785, "call")).toBeUndefined();
+});
+
+// SPY 749 on 2026-09-23: a two-sided call next to a 0/0.01 put read delta 1.000 and
+// gamma .000 between 748 (.994) and 750 (.993), whose puts bid a cent.
+test("a strike without an out-of-the-money bid keeps delta monotonic across the chain", () => {
+  const expiration = Date.UTC(2026, 8, 25) / 1000;
+  const now = Date.UTC(2026, 8, 23, 16, 0);
+  const spot = 767;
+  const price = (side: "call" | "put", strike: number) => valueOption({ side, spot, strike,
+    daysToExpiry: 2.2, rate: 0.04, volatility: 0.22, dividendYield: 0.04 }).price;
+  const quoted = (side: "call" | "put", strike: number): OptionContract => {
+    const mid = price(side, strike);
+    const bid = Math.max(0, Math.round((mid - 0.07) * 100) / 100);
+    return { ...contract(strike, 0, 10, 10), expiration, bid, ask: Math.round((mid + 0.07) * 100) / 100 };
+  };
+  const strikes = [746, 747, 748, 749, 750, 765, 766, 767, 768, 769];
+  const chain: OptionsChain = { underlyingSymbol: "SPY", expirationDates: [expiration], asOf: new Date(now).toISOString(),
+    calls: strikes.map((strike) => quoted("call", strike)),
+    puts: strikes.map((strike) => strike === 749 ? { ...quoted("put", strike), bid: 0, ask: 0.01 } : quoted("put", strike)) };
+  const volatilities = solveChainVolatilities(chain, spot, 0, now);
+  const deltas = strikes.map((strike) => calculateOptionGreeks(chain.calls.find((c) => c.strike === strike),
+    "call", spot, 0, volatilities)!.delta);
+  for (let index = 1; index < deltas.length; index += 1) expect(deltas[index]!).toBeLessThan(deltas[index - 1]!);
+  expect(deltas[3]!).toBeLessThan(1);
+  expect(calculateOptionGreeks(chain.puts.find((p) => p.strike === 749), "put", spot, 0, volatilities)).toBeUndefined();
+});
+
+// SHY 81.53 on 2026-11-30, 18 days out: every out-of-the-money contract is offered 0.00/0.10, and the in-the-money
+// quotes' spreads (82P 0.65/2.20) are wider than any time value a 1-3 year Treasury fund's option carries.
+test("a chain whose out-of-the-money side nobody bids solves no IV from in-the-money spread noise, and says why", () => {
+  const expiration = Date.UTC(2026, 11, 18) / 1000;
+  const now = Date.UTC(2026, 10, 30, 21, 0);
+  const spot = 81.53;
+  const quoted = (strike: number, bid: number, ask: number): OptionContract => ({ ...contract(strike, 0, 0, 10), expiration, bid, ask });
+  const chain: OptionsChain = { underlyingSymbol: "SHY", expirationDates: [expiration], asOf: new Date(now).toISOString(),
+    calls: [quoted(80, 1.4, 1.65), quoted(81, 0.35, 0.65), quoted(82, 0, 0.1), quoted(83, 0, 0.1)],
+    puts: [quoted(80, 0, 0.1), quoted(81, 0, 0.1), quoted(82, 0.65, 2.2), quoted(83, 0.65, 1.9)] };
+  const volatilities = solveChainVolatilities(chain, spot, 0.0375, now);
+  expect(volatilities.byStrike.size).toBe(0);
+  expect(calculateOptionGreeks(chain.puts.find((put) => put.strike === 82), "put", spot, 0.0375, volatilities)).toBeUndefined();
+  expect([ivSolvedNote(false, false), ivSolvedNote(false)]).toEqual([IV_UNSOLVED_NOTE, "IV solved from quote mids"]);
+});
+
+test("activity totals require each reported contract's input without discarding independent metrics", () => {
+  const chain: OptionsChain = {
+    underlyingSymbol: "AAPL", expirationDates: [],
+    calls: [contract(100, .25, 10, 20)], puts: [contract(100, .25, 0, 0)],
+  };
+  for (const invalid of [undefined, Number.NaN, Infinity, -1]) {
+    const partial = { ...chain, calls: [{ ...chain.calls[0]!, openInterest: invalid }] };
+    const summary = calculateOptionsSummary(partial, 100, [], { valuationTime: 0, byStrike: new Map([[100, .25]]), filled: new Set(), forwards: new Map() });
+    expect(summary.expirationVolume).toBe(10);
+    expect(summary.putCallVolumeRatio).toBe(0);
+    expect(summary.putCallOpenInterestRatio).toBeNull();
+    // The blank ratio counts what left it blank, so the pane can say so rather than show a bare dash.
+    expect(summary.uncounted).toEqual({ volume: 0, openInterest: 1 });
+    expect(summary.atmImpliedVolatility).toBe(.25);
+  }
+  const missingVolume = calculateOptionsSummary({ ...chain, puts: [{ ...chain.puts[0]!, volume: undefined }] }, 100, [], NO_VOLS);
+  expect(missingVolume.expirationVolume).toBeNull();
+  expect(missingVolume.putCallVolumeRatio).toBeNull();
+  expect(missingVolume.putCallOpenInterestRatio).toBe(0);
+  expect(missingVolume.uncounted).toEqual({ volume: 1, openInterest: 0 });
+  const zero = calculateOptionsSummary({ ...chain, calls: [{ ...chain.calls[0]!, volume: 0, openInterest: 0 }] }, 100, [], NO_VOLS);
+  expect(zero.expirationVolume).toBe(0);
+  expect(zero.putCallVolumeRatio).toBeNull();
+  expect(zero.putCallOpenInterestRatio).toBeNull();
+  // Zero calls blank the ratios with every contract counted.
+  expect(zero.uncounted).toEqual({ volume: 0, openInterest: 0 });
+});
+
+
+test("rejects bad observations inside the selected HV window instead of bridging them", () => {
+  const good = priceHistory();
+  const extended = [{ date: new Date(Date.UTC(2025, 11, 31)), close: 100 }, ...good];
+  for (const bad of [{ high: 90, low: 110 }, { high: 99 }, { close: 0 }, { close: Number.NaN }]) {
+    const points = extended.map((point, i) => i === 15 ? { ...point, ...bad } : point);
+    expect(historicalVolatility30d(points)).toBeNull();
+    const summary = calculateOptionsSummary({ underlyingSymbol: "AAPL", expirationDates: [], calls: [contract(100, .2, 100, 200)], puts: [] }, 100, points, { valuationTime: 0, byStrike: new Map([[100, .2]]), filled: new Set(), forwards: new Map() });
+    expect(summary.historicalVolatilityUnavailableReason).toBeTruthy();
+    expect(summary.impliedHistoricalRatio).toBeNull();
+    expect(summary.atmImpliedVolatility).toBe(.2);
+  }
+  // An excluded earlier bad bar cannot contaminate a complete later window.
+  expect(historicalVolatility30d([{ ...extended[0]!, high: 90, low: 110 }, ...good])).toBeCloseTo(historicalVolatility30d(good)!, 12);
+});
+
+test("deduplicates corrections before selecting 31 observations and retains immutable rejected source data", () => {
+  const good = priceHistory();
+  expect(historicalVolatility30d(good.slice(1).flatMap((point) => [point, point]))).toBeNull();
+  const broken = { ...good[15]!, high: 90, low: 110 };
+  const corrected = [...good.slice(0, 15), broken, ...good.slice(16), good[15]!];
+  expect(historicalVolatility30d(corrected)).toBeCloseTo(historicalVolatility30d(good)!, 12);
+  const chain = { underlyingSymbol: "AAPL", expirationDates: [], calls: [], puts: [] };
+  const summary = calculateOptionsSummary(chain, 100, [...good, broken], NO_VOLS);
+  expect(summary.historicalVolatility30d).toBeNull();
+  const diagnostic = summary.historicalVolatilityIntegrity!;
+  expect(diagnostic.sourcePoints).toHaveLength(1);
+  expect(diagnostic.sourcePoints[0]!.date).toBe(good[15]!.date.toISOString());
+  broken.high = 120;
+  expect(diagnostic.sourcePoints[0]!.high).toBe(90);
+  expect(Object.isFrozen(diagnostic.sourcePoints)).toBe(true);
+  expect(Object.isFrozen(diagnostic.sourcePoints[0])).toBe(true);
+});
+
+test("validates chronology without requiring full OHLC and handles finite extreme prices", () => {
+  const good = priceHistory();
+  expect(historicalVolatility30d([...good].reverse())).toBeCloseTo(historicalVolatility30d(good)!, 12);
+  expect(historicalVolatility30d([...good, { date: new Date(Number.NaN), close: 100 }])).toBeNull();
+  expect(historicalVolatility30d(good.map((point, i) => ({ ...point, close: i % 2 ? 1e300 : 1e-300 })))).toBeFinite();
+  expect(historicalVolatility30d(good.map((point) => ({ ...point, close: 100 })))).toBe(0);
+});
+
+test("retains rejected-source diagnostics before enough history exists for HV30", () => {
+  const chain = { underlyingSymbol: "AAPL", expirationDates: [], calls: [], puts: [] };
+  const bad = { date: new Date("2026-09-22"), close: 100, high: 90, low: 110 };
+  const summary = calculateOptionsSummary(chain, 100, [bad], NO_VOLS);
+  expect(summary.historicalVolatility30d).toBeNull();
+  expect(summary.historicalVolatilityIntegrity!.sourcePoints).toHaveLength(1);
+  expect(summary.historicalVolatilityUnavailableReason).toContain("contradictory prices");
+  bad.high = 120;
+  expect(summary.historicalVolatilityIntegrity!.sourcePoints[0]!.high).toBe(90);
+  const missing = calculateOptionsSummary(chain, 100, [{ date: bad.date, close: 0 }], NO_VOLS);
+  expect(missing.historicalVolatilityUnavailableReason).toContain("nonpositive close");
+});
+
+// Range-only history requests can return weekly observations even for a daily metric.
+test("HV30 rejects weekly and intraday bars instead of applying daily annualization", () => {
+  const daily = priceHistory();
+  for (const step of [7 * 86_400_000, 3_600_000]) {
+    const points = daily.map((point, index) => ({ ...point, date: new Date(Date.UTC(2026, 0, 1) + index * step) }));
+    const summary = calculateOptionsSummary({ underlyingSymbol: "TEST", expirationDates: [], calls: [], puts: [] }, 100, points, NO_VOLS);
+    expect(summary.historicalVolatility30d).toBeNull();
+    expect(summary.impliedHistoricalRatio).toBeNull();
+    expect(summary.historicalVolatilityUnavailableReason).toContain(step > 86_400_000 ? "weekly" : "intraday");
+  }
+});
+
+test("OMON ^VIX values off expiry-matched VX future only with verified expiry and matching non-future timestamp", () => {
+  const base = { price: 21.67, observedAt: Date.parse("2026-12-04T21:15:00Z"), valuationTime: Date.parse("2026-12-04T21:14:58Z"), basis: "close" as const, session: null };
+  const vxCurve = {
+    asOf: "2026-12-05T02:10:00Z",
+    settlementDate: "2026-12-04",
+    contracts: [
+      { symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.80, settlement: 21.21, asOf: "2026-12-05T02:10:00Z" } as never,
+      { symbol: "VX/F7", expiration: "", lastTrade: "2027-01-20", price: 21.9, settlement: 21.85, asOf: "2026-12-04T21:10:00Z" } as never,
+    ],
+  };
+  const dec16 = Date.parse("2026-12-16T00:00:00Z") / 1000;
+  const dec15 = Date.parse("2026-12-15T00:00:00Z") / 1000;
+  const dec09 = Date.parse("2026-12-09T00:00:00Z") / 1000;
+  const jan20 = Date.parse("2027-01-20T00:00:00Z") / 1000;
+
+  // Chosen settlement dates from settlementDate (EST 16:00 -> 21:00Z), not the later overnight trade asOf.
+  const matchedClose = vixOptionModelSpot(base, dec16, vxCurve, base.valuationTime);
+  expect(matchedClose).toMatchObject({
+    price: 21.21,
+    basis: "future",
+    futureSymbol: "VX/Z6",
+    futureExpiry: "2026-12-16",
+    observedAt: Date.parse("2026-12-04T21:00:00Z"),
+  });
+
+  // Never value an earlier chain (21:14:58Z) with a later VX trade (02:10Z next day):
+  // with a valid earlier settlement, falls back to the settlement; without settlement, falls back to spot.
+  const liveBase = { ...base, basis: "last" as const };
+  expect(vixOptionModelSpot(liveBase, dec16, vxCurve, liveBase.valuationTime)).toMatchObject({
+    price: 21.21,
+    basis: "future",
+    futureSymbol: "VX/Z6",
+    observedAt: Date.parse("2026-12-04T21:00:00Z"),
+  });
+  expect(vixOptionModelSpot(liveBase, dec16, {
+    ...vxCurve,
+    settlementDate: null,
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.80, settlement: null, asOf: "2026-12-05T02:10:00Z" } as never],
+  }, liveBase.valuationTime)).toMatchObject({
+    price: 21.67,
+    basis: "last",
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+
+  // A trade at or before the chain's valuationTime is accepted and dated from its own matched.asOf.
+  const sameSessionTrade = vixOptionModelSpot(liveBase, dec16, {
+    asOf: "2026-12-05T02:10:00Z",
+    settlementDate: "2026-12-04",
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.55, settlement: 21.21, asOf: "2026-12-04T21:14:00Z" } as never],
+  }, liveBase.valuationTime);
+  expect(sameSessionTrade).toMatchObject({
+    price: 21.55,
+    basis: "future",
+    futureSymbol: "VX/Z6",
+    observedAt: Date.parse("2026-12-04T21:14:00Z"),
+  });
+
+  // Never value a midday chain (14:00 ET / 19:00Z) with a later 16:00 ET settlement.
+  const middayBase = { ...base, basis: "last" as const, observedAt: Date.parse("2026-12-04T19:00:00Z"), valuationTime: Date.parse("2026-12-04T19:00:00Z") };
+  expect(vixOptionModelSpot(middayBase, dec16, {
+    asOf: "2026-12-04T21:10:00Z",
+    settlementDate: "2026-12-04",
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: null, settlement: 21.21, asOf: null } as never],
+  }, middayBase.valuationTime)).toMatchObject({
+    price: 21.67,
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+
+  // Never date a trade from vxCurve.asOf, settlementDate, base.observedAt, or Date.now() when matched.asOf is missing.
+  expect(vixOptionModelSpot(liveBase, dec16, {
+    asOf: "2026-12-04T21:10:00Z",
+    settlementDate: "2026-12-04",
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.55, settlement: null, asOf: null } as never],
+  }, liveBase.valuationTime)).toMatchObject({
+    price: 21.67,
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+
+  // Never date a settlement from matched.asOf, vxCurve.asOf, base.observedAt, or Date.now() when settlementDate is missing.
+  expect(vixOptionModelSpot(base, dec16, {
+    asOf: "2026-12-04T21:10:00Z",
+    settlementDate: null,
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: null, settlement: 21.21, asOf: "2026-12-04T21:10:00Z" } as never],
+  }, base.valuationTime)).toMatchObject({
+    price: 21.67,
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+
+  // Explicit expiration disagreeing with targetExpiry must not match through lastTrade.
+  expect(vixOptionModelSpot(base, dec15, vxCurve, base.valuationTime)).toMatchObject({
+    price: 21.67,
+    basis: "close",
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-15",
+  });
+
+  // Without a verified explicit expiration, lastTrade alone must not match.
+  expect(vixOptionModelSpot(base, jan20, vxCurve, base.valuationTime)).toMatchObject({
+    price: 21.67,
+    basis: "close",
+    vixSpotFallback: true,
+    futureExpiry: "2027-01-20",
+  });
+
+  // Unmatched weekly expiry falls back to spot with vixSpotFallback.
+  expect(vixOptionModelSpot(base, dec09, vxCurve, base.valuationTime)).toMatchObject({
+    price: 21.67,
+    basis: "close",
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-09",
+  });
+
+  // Daylight-saving date-only settlement uses the 16:00 EDT close (20:00Z), not fixed 21:00Z.
+  const dstValuationTime = Date.parse("2026-07-15T20:14:00Z");
+  const dstMatched = vixOptionModelSpot(
+    { ...base, observedAt: Date.parse("2026-07-15T20:15:00Z"), valuationTime: dstValuationTime },
+    Date.parse("2026-08-19T00:00:00Z") / 1000,
+    {
+      asOf: "2026-07-15T22:00:00Z",
+      settlementDate: "2026-07-15",
+      contracts: [{ symbol: "VX/Q6", expiration: "2026-08-19", lastTrade: "2026-08-19", price: 18.4, settlement: 18.1, asOf: "2026-07-15T22:00:00Z" } as never],
+    },
+    dstValuationTime,
+  );
+  expect(dstMatched?.observedAt).toBe(Date.parse("2026-07-15T20:00:00Z"));
+
+  // Null/stale cash VIX quote with a valid Friday close chain: pass the chain valuation time
+  // independently so a later overnight VX trade is rejected, an earlier VX settle is used,
+  // and missing chain valuation time rejects all VX candidates.
+  const saturdayNow = Date.parse("2026-12-05T16:00:00Z");
+  const fridayVixChain = { underlyingSymbol: "^VIX", asOf: "2026-12-04T21:14:58.000Z" };
+  const vixInstrument = { symbol: "^VIX", exchange: "CBOE", instrumentType: "INDEX" };
+  const nullCashBase = optionModelSpot(null, fridayVixChain, saturdayNow, "CBOE", vixInstrument);
+  expect(nullCashBase).toBeNull();
+  const independentChainTime = optionChainValuationTime(fridayVixChain, saturdayNow, "CBOE", vixInstrument);
+  expect(independentChainTime).toBe(Date.parse("2026-12-04T21:14:58.000Z"));
+
+  // Later VX trade only (no valid earlier settle) with null cash quote must be rejected.
+  expect(vixOptionModelSpot(nullCashBase, dec16, {
+    asOf: "2026-12-05T02:10:00Z",
+    settlementDate: null,
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.80, settlement: null, asOf: "2026-12-05T02:10:00Z" } as never],
+  }, independentChainTime)).toBeNull();
+
+  // Later VX trade alongside an earlier Friday VX settle with null cash quote: rejects the
+  // later trade and uses the preceding settle, preserving the chain's valuationTime.
+  expect(vixOptionModelSpot(nullCashBase, dec16, vxCurve, independentChainTime)).toMatchObject({
+    price: 21.21,
+    basis: "future",
+    futureSymbol: "VX/Z6",
+    futureExpiry: "2026-12-16",
+    observedAt: Date.parse("2026-12-04T21:00:00Z"),
+    valuationTime: Date.parse("2026-12-04T21:14:58.000Z"),
+  });
+
+  // Without any chain valuation timestamp (null base + missing chain asOf), reject VX candidates.
+  expect(optionChainValuationTime({ underlyingSymbol: "^VIX" }, saturdayNow, "CBOE", vixInstrument)).toBeNull();
+  expect(vixOptionModelSpot(null, dec16, vxCurve, null)).toBeNull();
+
+  // Valid cash VIX quote with missing or invalid chain asOf: optionModelSpot falls back to the cash
+  // close (or now), while optionChainValuationTime returns null. vixOptionModelSpot must NOT fall back
+  // to base.valuationTime and must select cash spot rather than any VX trade or settlement.
+  const validCashQuote = createTestQuote({
+    symbol: "^VIX",
+    price: 21.67,
+    regularClose: 21.67,
+    regularCloseSessionDate: "2026-12-04",
+    lastUpdated: Date.parse("2026-12-04T21:15:00Z"),
+    listingExchangeName: "CBOE INDICES",
+    instrumentType: "INDEX",
+    marketState: "CLOSED",
+  });
+  const undatedChain = { underlyingSymbol: "^VIX" };
+  const closedCashBase = optionModelSpot(validCashQuote, undatedChain, saturdayNow, "CBOE", vixInstrument);
+  expect(closedCashBase).toMatchObject({ price: 21.67, basis: "close", valuationTime: Date.parse("2026-12-04T21:00:00Z") });
+  const missingClosedChainTime = optionChainValuationTime(undatedChain, saturdayNow, "CBOE", vixInstrument);
+  expect(missingClosedChainTime).toBeNull();
+  expect(vixOptionModelSpot(closedCashBase, dec16, {
+    asOf: "2026-12-04T21:00:00Z",
+    settlementDate: "2026-12-04",
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.55, settlement: 21.21, asOf: "2026-12-04T20:55:00Z" } as never],
+  }, missingClosedChainTime)).toMatchObject({
+    price: 21.67,
+    basis: "close",
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+
+  // Same in an open session when optionModelSpot supplies `now` for an undated/invalid-asOf chain.
+  const fridayMidday = Date.parse("2026-12-04T19:00:00Z");
+  const invalidAsOfChain = { underlyingSymbol: "^VIX", asOf: "not-a-timestamp" };
+  const openCashBase = optionModelSpot(validCashQuote, invalidAsOfChain, fridayMidday, "CBOE", vixInstrument);
+  expect(openCashBase).toMatchObject({ price: 21.67, basis: "last", valuationTime: fridayMidday });
+  const missingOpenChainTime = optionChainValuationTime(invalidAsOfChain, fridayMidday, "CBOE", vixInstrument);
+  expect(missingOpenChainTime).toBeNull();
+  expect(vixOptionModelSpot(openCashBase, dec16, {
+    asOf: "2026-12-04T18:55:00Z",
+    settlementDate: "2026-12-03",
+    contracts: [{ symbol: "VX/Z6", expiration: "2026-12-16", lastTrade: "2026-12-15", price: 21.40, settlement: 21.10, asOf: "2026-12-04T18:55:00Z" } as never],
+  }, missingOpenChainTime)).toMatchObject({
+    price: 21.67,
+    basis: "last",
+    vixSpotFallback: true,
+    futureExpiry: "2026-12-16",
+  });
+});
+
+test("OMON ^VIX forward-mode IV, Greeks, and calculator handoff carry the matched VX forward and non-default chain rate consistently (q = r)", () => {
+  const expiration = Date.UTC(2027, 2, 17) / 1000;
+  const now = Date.UTC(2026, 11, 4, 21, 0);
+  const days = (Date.UTC(2027, 2, 17, 20, 0) - now) / 86_400_000;
+  const rate = 0.085; // deliberately non-default discount rate
+  const vxForward = 21.2;
+  const parityForward = 24.5; // deliberately different put-call parity forward embedded in option quotes
+  const trueVolAtParity = 0.72;
+  const quoteAt = (side: "call" | "put", strike: number): OptionContract => {
+    const mid = valueOption({ side, spot: parityForward, strike, daysToExpiry: days, rate, volatility: trueVolAtParity, dividendYield: rate }).price;
+    return { ...contract(strike, 0, 100, 500), expiration, bid: Math.max(0.05, mid - 0.05), ask: mid + 0.05, lastPrice: mid };
+  };
+  const strikes = [18, 20, 21, 22, 24, 26];
+  const chain: OptionsChain = {
+    underlyingSymbol: "^VIX",
+    expirationDates: [expiration],
+    asOf: new Date(now).toISOString(),
+    rate,
+    calls: strikes.map((strike) => quoteAt("call", strike)),
+    puts: strikes.map((strike) => quoteAt("put", strike)),
+  };
+
+  // Without useSpotAsForward, parity forward (~24.5) dominates; with useSpotAsForward, the matched VX forward (21.2) is used.
+  const parityVols = solveChainVolatilities(chain, vxForward, rate, now);
+  expect(parityVols.forwards.get(expiration)?.parity).toBe(true);
+  expect(parityVols.forwards.get(expiration)!.forward).toBeCloseTo(parityForward, 1);
+
+  const vxVols = solveChainVolatilities(chain, vxForward, rate, now, { useSpotAsForward: true });
+  expect(vxVols.rate).toBe(rate);
+  expect(vxVols.spotIsForward).toBe(true);
+  expect(vxVols.forwards.get(expiration)).toEqual({ forward: vxForward, parity: false });
+
+  // Solved OTM call IV at strike 24 must reprice the 24 call mid at (F = vxForward, r = 0.085, q = 0.085),
+  // not at the parity forward (where IV was 0.72).
+  const iv24 = vxVols.byStrike.get(24)!;
+  expect(Math.abs(iv24 - trueVolAtParity)).toBeGreaterThan(0.05);
+  const call24 = chain.calls.find((c) => c.strike === 24)!;
+  const put24 = chain.puts.find((p) => p.strike === 24)!;
+  const call24Greeks = calculateOptionGreeks(call24, "call", vxForward, rate, vxVols)!;
+  const put24Greeks = calculateOptionGreeks(put24, "put", vxForward, rate, vxVols)!;
+  expect(call24Greeks.price).toBeCloseTo((call24.bid + call24.ask) / 2, 4);
+
+  // Black-76 futures put-call delta parity at the non-default chain rate: delta_call - delta_put = exp(-r * T).
+  const expectedDiscount = Math.exp(-rate * (days / 365));
+  expect(call24Greeks.delta - put24Greeks.delta).toBeCloseTo(expectedDiscount, 6);
+  // Distinct from default 4% discount rate so a hardcoded default rate fails this check.
+  expect(Math.abs((call24Greeks.delta - put24Greeks.delta) - Math.exp(-0.04 * (days / 365)))).toBeGreaterThan(0.005);
+
+  // Calculator handoff carries BOTH rate and dividendYield (q = r) at the non-default chain rate, never falling back to 4%.
+  const row24 = {
+    strike: 24,
+    call: call24,
+    put: put24,
+    impliedVolatility: iv24,
+    impliedVolatilityFilled: false,
+    isPositionStrike: false,
+  };
+  const spotLabel = modelSpotStamp({ basis: "future", session: null, observedAt: now, futureSymbol: "VX/H7" });
+  const valuation = { time: vxVols.valuationTime, spotLabel, forward: vxVols.forwards.get(expiration) ?? null };
+  const callCalcParams = buildChainCalcParams({
+    symbol: "^VIX", row: row24, side: "call", spot: vxForward, rate: vxVols.rate, dividendYield: vxVols.rate, valuation,
+  })!;
+  const putCalcParams = buildChainCalcParams({
+    symbol: "^VIX", row: row24, side: "put", spot: vxForward, rate: vxVols.rate, dividendYield: vxVols.rate, valuation,
+  })!;
+  expect(callCalcParams.rate).toBe(String(rate));
+  expect(callCalcParams.dividendYield).toBe(String(rate));
+  const callDraft = draftFromParams(callCalcParams);
+  const putDraft = draftFromParams(putCalcParams);
+  expect(callDraft.rate).toBe(rate);
+  expect(callDraft.dividendYield).toBe(rate);
+  const calcCallVal = valueOption(callDraft);
+  const calcPutVal = valueOption(putDraft);
+  expect(calcCallVal.price).toBeCloseTo(call24Greeks.price, 6);
+  expect(calcCallVal.delta).toBeCloseTo(call24Greeks.delta, 6);
+  expect(calcCallVal.delta - calcPutVal.delta).toBeCloseTo(expectedDiscount, 6);
+
+  // Zero discount rate (e.g. Deribit) also carries through rather than defaulting to 4%.
+  const zeroParams = buildChainCalcParams({
+    symbol: "BTC-USD", row: row24, side: "call", spot: vxForward, rate: 0, dividendYield: 0, valuation,
+  })!;
+  expect(draftFromParams(zeroParams)).toMatchObject({ rate: 0, dividendYield: 0 });
+});
+
+test("calculateOptionsSummary exposes atmStrike/atmStrikes and represents equally-near ATM ties accurately", async () => {
+  const expiration = Date.UTC(2027, 0, 15) / 1000;
+  const now = Date.UTC(2026, 11, 4, 21, 0);
+  const spot = 57.06;
+  const chain: OptionsChain = {
+    underlyingSymbol: "FXY",
+    expirationDates: [expiration],
+    asOf: new Date(now).toISOString(),
+    calls: [
+      { ...contract(57, 0.084, 50, 200), expiration, bid: 0.40, ask: 0.95, lastPrice: 0.80 },
+      { ...contract(58, 0.097, 80, 400), expiration, bid: 0.40, ask: 0.45, lastPrice: 0.46 },
+    ],
+    puts: [
+      { ...contract(57, 0.084, 5, 100), expiration, bid: 0.40, ask: 0.70, lastPrice: 0.50 },
+      { ...contract(58, 0.097, 5, 200), expiration, bid: 1.00, ask: 1.30, lastPrice: 1.10 },
+    ],
+  };
+  const vols = solveChainVolatilities(chain, spot, 0, now);
+  const summary = calculateOptionsSummary(chain, spot, [], vols);
+  expect(summary.atmStrike).toBe(57);
+  expect(summary.atmStrikes).toEqual([57]);
+  expect(summary.atmImpliedVolatility).toBeGreaterThan(0);
+
+  // When spot sits midway between two equally-near strikes (57 and 58), atmStrike is null and atmStrikes holds both.
+  const tiedSpot = 57.5;
+  const tiedChain: OptionsChain = {
+    underlyingSymbol: "FXY",
+    expirationDates: [expiration],
+    asOf: new Date(now).toISOString(),
+    calls: [
+      { ...contract(57, 0.10, 50, 500), expiration, bid: 1.10, ask: 1.20, lastPrice: 1.15 },
+      { ...contract(58, 0.12, 50, 500), expiration, bid: 0.60, ask: 0.70, lastPrice: 0.65 },
+    ],
+    puts: [
+      { ...contract(57, 0.10, 50, 500), expiration, bid: 0.55, ask: 0.65, lastPrice: 0.60 },
+      { ...contract(58, 0.12, 50, 500), expiration, bid: 1.05, ask: 1.15, lastPrice: 1.10 },
+    ],
+  };
+  const tiedVols = solveChainVolatilities(tiedChain, tiedSpot, 0, now);
+  const tiedSummary = calculateOptionsSummary(tiedChain, tiedSpot, [], tiedVols);
+  expect(tiedSummary.atmStrike).toBeNull();
+  expect(tiedSummary.atmStrikes).toEqual([57, 58]);
+  expect(tiedSummary.atmImpliedVolatility).toBeCloseTo((tiedVols.byStrike.get(57)! + tiedVols.byStrike.get(58)!) / 2, 10);
+
+  // Even when the straddle picks the first of the two tied strikes (57), OMON keeps K 57 visible in text and JSON.
+  const quote = createTestQuote({ symbol: "FXY", price: tiedSpot, regularClose: tiedSpot, marketState: "CLOSED", lastUpdated: now });
+  const args: HeadlessPaneLoadArgs = { rawArgument: "FXY", argument: "FXY", symbols: ["FXY"], options: { expiration: "2027-01-15" } };
+  const ctx: HeadlessPaneContext = {
+    marketData: createTestDataProvider({
+      getQuote: async () => quote,
+      getTickerFinancials: async () => ({ quote, annualStatements: [], quarterlyStatements: [], priceHistory: [] }),
+      getOptionsChain: async () => tiedChain,
+      getPriceHistoryForResolution: async () => [],
+      getCorporateActions: async () => ({ symbol: "FXY", dividends: [], splits: [], earnings: [], coverage: { dividends: "available", splits: "available" } }),
+    }),
+    apiClient: {
+      getCloudYieldCurve: async () => [{ maturity: "1M", maturityYears: 1 / 12, yield: 4, asOf: "2026-12-04" }],
+      impliedVolatility: async () => { throw new Error("not needed"); },
+      optionsPositioning: async () => { throw new Error("not needed"); },
+    } as unknown as HeadlessPaneContext["apiClient"],
+    config: createDefaultConfig("."),
+    signal: new AbortController().signal,
+  };
+  const report = await optionsHeadless.load(args, ctx);
+  const summarySection = report.sections.find((s) => s.title === "Summary");
+  const straddleEntry = summarySection && "entries" in summarySection
+    ? summarySection.entries?.find((entry) => entry.key === "straddle") : null;
+  expect(report.metadata?.atmStrike).toBeNull();
+  expect(report.metadata?.atmStrikes).toEqual([57, 58]);
+  expect(report.metadata?.straddleStrike).toBe(57);
+  expect(straddleEntry?.formatted).toContain("K 57");
+});
+
+test("titleCase preserves author-written casing inside parenthetical qualifiers", () => {
+  expect(titleCase("Price Return (continuous futures; includes rolls)")).toBe("Price Return (continuous futures; includes rolls)");
+  expect(titleCase("price return (continuous futures)")).toBe("Price Return (continuous futures)");
+});

@@ -1,0 +1,284 @@
+diff --git a/src/cli/commands/market/news.ts b/src/cli/commands/market/news.ts
+index e0e9b1f..922e68c 100644
+--- a/src/cli/commands/market/news.ts
++++ b/src/cli/commands/market/news.ts
+@@ -16,6 +16,23 @@ import { commodityNewsRoute, closestStoriesReason, newsSearchHeading, noStoriesM
+ import { formatReaderTime } from "../../../utils/utc-time";
+ import { rowsFreshness } from "../../freshness";
+ import { cloudNewsFreshness, cloudRealtimeAccess } from "../../../plugins/builtin/shared/report-freshness";
++import type { HeadlessPaneFreshness } from "../../../types/headless";
++
++/**
++ * The freshness line for a list of stories, from whichever source answered.
++ *
++ * A profile with no Gloom Cloud session has no cloud news to delay: the stories came from the plugins, so the
++ * line names the publishers that carried them and says the verdict is live. Claiming `Gloom Cloud · 12 h
++ * delayed` over a headline from three minutes ago is the mislabel this replaces. A signed-in profile keeps the
++ * cloud rule, where the plan really does decide what the cloud will serve.
++ */
++async function newsFreshness(articles: ReadonlyArray<{ source: string }>): Promise<HeadlessPaneFreshness> {
++  const access = await cloudRealtimeAccess();
++  const cloud = cloudNewsFreshness(access);
++  if (access !== false) return cloud;
++  const publishers = [...new Set(articles.map((article) => article.source).filter(Boolean))].slice(0, 3).join(", ");
++  return { ...cloud, status: "live", delayMinutes: undefined, ...(publishers ? { source: publishers } : {}) };
++}
+ import { resolveCliListing, loadListingQuote, listingIdentity, requireCliListing, loadForListing, listingTitle, listingHeading, listingReadNotes, coinListingNotes } from "../../listing-arg";
+ import { isRoundTheClockCoin } from "../../../utils/crypto-pair";
+ import { isUsListingExchange } from "../../../utils/exchanges";
+@@ -111,7 +128,7 @@ async function printNewsSearch(
+     ...(searched ? {} : { warnings: [`Searching stories for "${text}" failed: ${failure}`] }),
+     metadata: { ticker, search: text, feed: null, ...(closestReason ? { match: "closest" } : {}), ...(route ? { futuresNews: route.command } : {}),
+       ...(listing ? { listing: listing.key } : {}) },
+-    freshness: rowsFreshness(newsRows(articles), cloudNewsFreshness(await cloudRealtimeAccess())),
++    freshness: rowsFreshness(newsRows(articles), await newsFreshness(articles)),
+   }, {
+     heading: newsSearchHeading(text, [reason, closestReason].filter(Boolean).join("  ·  ") || undefined),
+     rows: newsRows,
+@@ -153,7 +170,7 @@ async function printMetalNews(route: MetalNewsRoute, limit: number, ctx: Paramet
+     data: found,
+     ...(failure === undefined ? {} : { warnings: [`Searching ${route.label.toLowerCase()} stories for "${route.metal}" failed: ${failure}`] }),
+     metadata: { ticker: null, search: route.metal, topics: [route.topic], feed: null, ...(companyNews ? { companyNews } : {}) },
+-    freshness: rowsFreshness(newsRows(found), cloudNewsFreshness(await cloudRealtimeAccess())),
++    freshness: rowsFreshness(newsRows(found), await newsFreshness(found)),
+   }, {
+     heading: metalNewsHeading(route),
+     rows: newsRows,
+@@ -347,7 +364,7 @@ export async function runNews(rawArgs: string[], ctx: Parameters<CliCommandDef["
+       ...(read.length > 0 ? { warnings: read } : {}),
+       metadata: { ticker: listing?.key ?? null, ...(identity ? listingMetadata(identity) : {}), feed: feed ?? null,
+         ...(window ? { from: window.from, to: window.to } : {}), ...(wordHint ? { textSearch: quotedSearchCommand(typed.toLowerCase()) } : {}) },
+-      freshness: rowsFreshness(newsRows(articles), cloudNewsFreshness(await cloudRealtimeAccess())),
++      freshness: rowsFreshness(newsRows(articles), await newsFreshness(articles)),
+     }, {
+       ...(heading ? { heading: days ? `${heading}${cliStyles.muted(`  ·  ${days}`)}` : heading } : {}),
+       rows: newsRows,
+diff --git a/src/cli/commands/system.ts b/src/cli/commands/system.ts
+index 82dc9bd..6c9028d 100644
+--- a/src/cli/commands/system.ts
++++ b/src/cli/commands/system.ts
+@@ -28,6 +28,8 @@ import {
+   KEYBINDINGS_CONFIG_KEY,
+ } from "./keybindings";
+ import { errorMessage } from "../../utils/errors";
++import { CLOUD_SOURCE, INDEPENDENT_SOURCE, marketSourceAllowed } from "../../config/independent-baseline";
++import { sourceCommand as independentCommand } from "./independent";
+ 
+ const DOCTOR_COUNT_UNITS: Record<string, string> = { plugins: "loaded", capabilities: "registered" };
+ 
+@@ -521,24 +523,53 @@ export function createSystemCliCommands(): CliCommandDef[] {
+     help: { group: CLI_COMMAND_GROUPS.app, usage: ["provider status"] },
+     execute: async (_args, ctx) => {
+       await withCliServices(ctx, async (services) => {
+-        const disabledSources = new Set(services.config.disabledSources ?? []);
+-        const rows = services.services.pluginRegistry.capabilities.manifests().map((manifest) => ({
+-          id: manifest.sourceId ?? manifest.id,
+-          capability: manifest.id,
+-          kind: manifest.kind,
+-          enabled: !disabledSources.has(manifest.sourceId ?? manifest.id),
+-          operations: manifest.operations.map((operation) => operation.id).join(","),
+-        }));
++        const config = services.config;
++        const capabilities = services.services.pluginRegistry.capabilities;
++        const disabledSources = new Set(config.disabledSources ?? []);
++        // Every source, including the ones switched off, so a profile can see what the lock is holding back.
++        const rows = capabilities.manifests({ includeDisabled: true }).map((manifest) => {
++          const sourceId = manifest.sourceId ?? manifest.id;
++          const pluginId = capabilities.get(manifest.id)?.pluginId ?? "";
++          const enabled = !disabledSources.has(sourceId);
++          // The router's own facade is the reader of every source, not one of them.
++          const answers = enabled && (pluginId === "core" || marketSourceAllowed(sourceId, manifest.kind, config));
++          return {
++            id: sourceId,
++            capability: manifest.id,
++            kind: manifest.kind,
++            enabled,
++            answers,
++            operations: manifest.operations.map((operation) => operation.id).join(","),
++          };
++        });
++        const cloudState = disabledSources.has(CLOUD_SOURCE) ? "off" : "ON";
++        process.stdout.write(`Lock: ${config.marketDataSource || "(none)"} \u00b7 Gloom Cloud: ${cloudState}\n\n`);
++        // A market-data plugin somebody installed for a different reason still sits in the profile. Say so, and
++        // name the command that switches it off: a lock that silently hides a plugin is a warning nobody reads.
++        const conflicts = rows.filter((row) =>
++          row.kind === "asset-data"
++          && String(row.enabled) === "yes"
++          && row.id !== INDEPENDENT_SOURCE
++          && row.id !== CLOUD_SOURCE
++          && row.id !== "core");
++        if (conflicts.length > 0) {
++          process.stdout.write(
++            `Warning: ${conflicts.length} other market-data plugin(s) installed: ${conflicts.map((row) => row.id).join(", ")}.\n`
++            + "  The lock keeps them from answering. `gloom independent match` disables them.\n\n",
++          );
++        }
+         ctx.printResult({ data: rows }, {
+           columns: [
+             { key: "id", header: "Source" },
+             { key: "kind", header: "Kind" },
+             { key: "enabled", header: "Enabled" },
++            { key: "answers", header: "Answers" },
+             { key: "operations", header: "Operations" },
+           ],
+           textColumns: [
+             { key: "capability", header: "Capability", shrink: false },
+             { key: "id", header: "Source" },
++            { key: "answers", header: "Answers" },
+             { key: "kind", header: "Kind", shrink: false },
+             { key: "enabled", header: "Enabled" },
+             { key: "operations", header: "Operations", format: (value) => String(value).split(",").join(", ") },
+@@ -728,6 +759,7 @@ export function createSystemCliCommands(): CliCommandDef[] {
+     configCommand,
+     cacheCommand,
+     providerCommand,
++    independentCommand,
+     pluginCommand,
+     layoutCommand,
+     paneCommand,
+diff --git a/src/cli/context.ts b/src/cli/context.ts
+index c45a852..c8034d3 100644
+--- a/src/cli/context.ts
++++ b/src/cli/context.ts
+@@ -8,6 +8,7 @@ import { AssetDataRouter } from "../sources/provider-router";
+ import { createAppServices } from "../core/app-services";
+ import type { PluginCapability } from "../capabilities";
+ import type { AppConfig } from "../types/config";
++import { marketSourceAllowed } from "../config/independent-baseline";
+ import type { GloomPlugin } from "../types/plugin";
+ import { standaloneSeriesCatalog, standaloneSeriesInvoker, standaloneSeriesNamed, type SeriesPlugins } from "../series/standalone";
+ import { setStandaloneSeriesCatalog } from "../series/standalone-catalog";
+@@ -60,7 +61,10 @@ function resolveCliCapabilities(config: AppConfig, plugins: readonly GloomPlugin
+         .filter((capability) => {
+           if (capability.kind !== "asset-data" && capability.kind !== "news") return false;
+           const sourceId = capability.sourceId ?? capability.id;
+-          return !disabledSources.has(sourceId);
++          if (disabledSources.has(sourceId)) return false;
++          // The lock applies to a command run exactly as it does in the app: a `gloom quote` on a profile
++          // that names one market-data source asks that source and nothing else, whatever else is enabled.
++          return marketSourceAllowed(sourceId, capability.kind, config);
+         })
+     ));
+ }
+diff --git a/src/cli/listing-arg/parse.ts b/src/cli/listing-arg/parse.ts
+index 4d180f5..cdf4176 100644
+--- a/src/cli/listing-arg/parse.ts
++++ b/src/cli/listing-arg/parse.ts
+@@ -14,6 +14,7 @@ import { companyLinesName } from "../../tickers/company-name";
+ import { canonicalExchange, parsePublicTickerKey, typedExchangeCode, exchangeCodeVenues, isSharedExchangeCode, displayTickerKey, exchangeLabel, isKnownExchangeCode, isUsListingExchange, typedExchangeVenue, usShareClassSpellings, publicTickerKey } from "../../utils/exchanges";
+ import { majorListings } from "../../tickers/search/major-listings";
+ import { stripStrayEdges } from "../symbol-args";
++import { expandPerpAlias } from "./perp-aliases";
+ import { isNoProviderMessage, isNoSourceAnswer } from "../../sources/provider-errors";
+ import { exchangeLineCoinListing, isSpotCommodityOrCurrencyPair, dashedCoinPair } from "../../utils/crypto-pair";
+ import { currencyPairSpelling } from "../../utils/currency-pair";
+@@ -75,6 +76,9 @@ export function parseListingArg(
+     listingSuffix?: boolean;
+   } = {},
+ ): ListingArg {
++  // PERP:ETH and HL:ETH are the terminal's spellings for a perpetual; expand them to the host's own
++  // `ETHUSDT:BINANCE` / `ETH:HYPERLIQUID` listing before anything validates the argument as a listing.
++  rawArg = expandPerpAlias(rawArg) ?? rawArg;
+   const stripped = stripStrayEdges(rawArg);
+   const raw = stripped.text || rawArg;
+   const terminal = terminalCode === undefined ? readTerminalListingCode(raw) : terminalCode;
+diff --git a/src/data/config/store/normalize.ts b/src/data/config/store/normalize.ts
+index 960a7a5..8caf387 100644
+--- a/src/data/config/store/normalize.ts
++++ b/src/data/config/store/normalize.ts
+@@ -10,6 +10,7 @@ import type {
+   SavedLayout,
+   TelemetryConfig,
+ } from "../../../types/config";
++import { applyIndependentBaseline } from "../../../config/independent-baseline";
+ import {
+   cloneLayout,
+   createDefaultConfig,
+@@ -141,7 +142,13 @@ export function normalizeLoadedConfig(
+     || typeof candidate.valueFlashingEnabled !== "boolean"
+     || typeof candidate.activeLayoutIndex !== "number";
+ 
+-  return { config, needsSave };
++  // The lock is read from the raw file, not from the cleaned object: `""` is the reader's explicit opt-out
++  // and the cleaned object carries no such field, so reading it later would look like a fresh profile and
++  // silently re-lock a profile that asked not to be.
++  const rawLock = (candidate as { marketDataSource?: unknown }).marketDataSource;
++  const optedOut = rawLock === "";
++  const based = optedOut ? { config: { ...config, marketDataSource: "" }, changed: false } : applyIndependentBaseline(config);
++  return { config: based.config, needsSave: needsSave || based.changed };
+ }
+ 
+ export function normalizeConfigForSave(config: AppConfig): AppConfig {
+@@ -193,7 +200,7 @@ export function normalizeConfigForSave(config: AppConfig): AppConfig {
+   delete persisted.sinceLastVisit;
+   if (config.sinceLastVisit === false) persisted.sinceLastVisit = false;
+ 
+-  return persisted;
++  return applyIndependentBaseline(persisted).config;
+ }
+ 
+ function withHeaderMarket(headerMarket: AppConfig["headerMarket"]): Pick<AppConfig, "headerMarket"> {
+diff --git a/src/plugins/registry/index.ts b/src/plugins/registry/index.ts
+index 8e17240..7f686ce 100644
+--- a/src/plugins/registry/index.ts
++++ b/src/plugins/registry/index.ts
+@@ -6,6 +6,7 @@ import {
+   type PluginCapability,
+ } from "../../capabilities";
+ import type { AppPersistencePort, AppTickerRepositoryPort } from "../../core/app-service-ports";
++import { marketSourceAllowed } from "../../config/independent-baseline";
+ import {
+   connectionHealth as sharedConnectionHealth,
+   type ConnectionHealthRegistry,
+@@ -215,8 +216,18 @@ export class PluginRegistry implements PluginRuntimeAccess {
+       isPluginEnabled: (pluginId) => !this.getConfig().disabledPlugins.includes(pluginId),
+       pluginName: (pluginId) => this.plugins.get(pluginId)?.name,
+       isCapabilityEnabled: (capability, pluginId) => {
+-        const disabledSources = this.getConfig().disabledSources ?? [];
+-        return !disabledSources.includes(capability.sourceId ?? capability.id) && !this.getConfig().disabledPlugins.includes(pluginId);
++        const config = this.getConfig();
++        const disabledSources = config.disabledSources ?? [];
++        if (disabledSources.includes(capability.sourceId ?? capability.id)) return false;
++        if (config.disabledPlugins.includes(pluginId)) return false;
++        // The lock: while a profile names one market-data source, no other source answers with prices or
++        // news, whatever plugin installed it. The router's own facade is the reader, not a source.
++        return marketSourceAllowed(
++          capability.sourceId ?? capability.id,
++          capability.kind,
++          config,
++          new Set([this.marketData.id]),
++        );
+       },
+       connectionHealth: this.connectionHealth,
+     });
+diff --git a/src/sources/gloomberb-cloud/index.ts b/src/sources/gloomberb-cloud/index.ts
+index 93230b8..a988ded 100644
+--- a/src/sources/gloomberb-cloud/index.ts
++++ b/src/sources/gloomberb-cloud/index.ts
+@@ -1221,7 +1221,9 @@ export function createGloomberbCloudCapabilities(provider = createGloomberbCloud
+     newsProvider({
+       id: providerId,
+       name: "Gloom Cloud",
+-      priority: 10,
++      // Behind the independent source (10): a profile on the baseline never reaches this one, and a
++      // profile that turns the lock off still prefers its own source for headlines.
++      priority: 100,
+       provider: {
+         supports(query: NewsQuery): boolean {
+           return normalizeNewsFeed(query) === "ticker" ? !!query.ticker && !predictionMarketListing(query.ticker, query.exchange) : true;
+diff --git a/src/types/config.ts b/src/types/config.ts
+index 5876084..86a2a32 100644
+--- a/src/types/config.ts
++++ b/src/types/config.ts
+@@ -312,6 +312,11 @@ export interface AppConfig {
+   /** Manual portfolios have taken the one currency their positions share. */
+   portfolioCurrenciesAdopted?: boolean;
+   disabledSources: string[];
++  /**
++   * Sheep's lock: the one source that may answer market-data and news capabilities. Anything else of
++   * those kinds is switched off for routing, whatever plugin installed it. Empty string opts out.
++   */
++  marketDataSource?: string;
+   pluginConfig: Record<string, Record<string, unknown>>;
+   theme: string;
+   chartPreferences: ChartPreferences;

@@ -1,0 +1,47 @@
+import { type ComponentType, type Ref } from "react";
+import { useUiHost } from "../../ui";
+
+/** Opens the field's menu from a shortcut or a parent form. */
+export interface SelectFieldHandle {
+  open(): void;
+  focus(): void;
+}
+
+interface SelectFieldOption {
+  label: string;
+  group?: string;
+  value: string;
+  description?: string;
+  disabled?: boolean;
+}
+
+export interface SelectFieldProps {
+  label?: string;
+  value: string;
+  disabled?: boolean;
+  options: SelectFieldOption[];
+  width?: number | string;
+  height?: number;
+  /** `field` is the framed form control used in dialogs. */
+  variant?: "field" | "inline" | "well";
+  includeUnsetOption?: boolean;
+  /** Return focus to the trigger when the menu closes (inside a dialog). */
+  restoreFocus?: boolean;
+  selectRef?: (handle: SelectFieldHandle | null) => void;
+  controlRef?: Ref<SelectFieldHandle>;
+  onFocus?: () => void;
+  onChange: (value: string) => void;
+}
+
+export function openSelectField(handle: SelectFieldHandle | null | undefined) {
+  handle?.open();
+}
+
+/**
+ * Desktop single-select field: a trigger that opens the kit Menu in the kit Popover, so every dropdown
+ * in the app looks and behaves the same.
+ */
+export function SelectField(props: SelectFieldProps) {
+  const HostSelectField = useUiHost().SelectField as ComponentType<SelectFieldProps> | undefined;
+  return HostSelectField ? <HostSelectField {...props} /> : null;
+}

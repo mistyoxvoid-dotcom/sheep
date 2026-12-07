@@ -1,0 +1,54 @@
+
+TICKER       VENUE          OUR PRICE     VENUE PRICE   OUR PREV      VENUE PREV    OUR %      VENUE %    PROVIDER
+----------------------------------------------------------------------------------------------------------------------------------------
+AAPL         Yahoo          345.87        345.87        346.85        346.85        -0.282%    -0.283%    gloom-independent 
+MSFT         Yahoo          450.00        450.00        467.11        467.11        -3.663%    -3.663%    gloom-independent 
+NVDA         Yahoo          138.81        138.81        150.57        150.57        -7.810%    -7.810%    gloom-independent 
+JPM          Yahoo          317.85        317.85        320.91        320.91        -0.954%    -0.954%    gloom-independent 
+XOM          Yahoo          162.30        162.30        161.37        161.37        +0.576%    +0.576%    gloom-independent 
+TSLA         Yahoo          410.65        410.65        424.76        424.76        -3.322%    -3.322%    gloom-independent 
+BRK-B        Yahoo          581.95        581.95        574.46        574.46        +1.304%    +1.304%    gloom-independent 
+KO           Yahoo          95.72         95.72         94.85         94.85         +0.917%    +0.917%    gloom-independent 
+SPY          Yahoo          728.08        728.08        739.18        739.18        -1.502%    -1.502%    gloom-independent 
+QQQ          Yahoo          654.41        654.41        672.16        672.16        -2.641%    -2.641%    gloom-independent 
+DIA          Yahoo          507.56        507.56        511.73        511.73        -0.815%    -0.815%    gloom-independent 
+IWM          Yahoo          275.80        275.80        276.71        276.71        -0.329%    -0.329%    gloom-independent 
+^GSPC        Yahoo          7297.07       7297.07       7405.98       7405.98       -1.471%    -1.471%    gloom-independent 
+^IXIC        Yahoo          24186.78      24186.78      24773.00      24773.00      -2.366%    -2.366%    gloom-independent 
+^DJI         Yahoo          50760.79      50760.79      51156.90      51156.90      -0.774%    -0.774%    gloom-independent 
+^VIX         Yahoo          21.67         21.67         18.46         18.46         +17.389%   +17.389%   gloom-independent 
+^TNX         Yahoo          5.02          5.02          5.08          5.08          -1.064%    -1.064%    gloom-independent 
+^RUT         Yahoo          2772.91       2772.91       2778.70       2778.70       -0.209%    -0.209%    gloom-independent 
+EURUSD=X     Yahoo          1.08          1.08          1.08          1.08          -0.046%    -0.046%    gloom-independent 
+BTCUSDT      Binance Spot   47590.24      47591.01      44043.10      44043.10      +8.054%    +8.056%    gloom-independent 
+ETHUSDT      Binance Spot   1483.70       1483.70       1389.01       1389.01       +6.813%    +6.813%    gloom-independent 
+SOLUSDT      Binance Spot   61.58         61.58         58.93         58.93         +4.515%    +4.515%    gloom-independent 
+XRPUSDT      Binance Spot   0.78160       0.78160       0.74200       0.74200       +5.337%    +5.337%    gloom-independent 
+DOGEUSDT     Binance Spot   0.04972       0.04972       0.04550       0.04550       +9.275%    +9.275%    gloom-independent 
+BNBUSDT      Binance Spot   460.99        460.99        438.16        438.16        +5.210%    +5.210%    gloom-independent 
+LINKUSDT     Binance Spot   7.65          7.65          7.38          7.38          +3.713%    +3.713%    gloom-independent 
+PERP:BTC     Binance USD-M  47559.70      47559.70      46403.60      46403.60      +2.491%    +2.491%    gloom-independent 
+PERP:ETH     Binance USD-M  1482.88       1482.88       1431.57       1431.57       +3.584%    +3.584%    gloom-independent 
+PERP:SOL     Binance USD-M  61.53         61.53         61.15         61.15         +0.621%    +0.621%    gloom-independent 
+PERP:XRP     Binance USD-M  0.78120       0.78120       0.76930       0.76930       +1.547%    +1.547%    gloom-independent 
+PERP:DOGE    Binance USD-M  0.04969       0.04969       0.04901       0.04901       +1.387%    +1.387%    gloom-independent 
+PERP:BNB     Binance USD-M  461.24        461.24        458.71        458.71        +0.551%    +0.552%    gloom-independent 
+PERP:LINK    Binance USD-M  7.64          7.64          7.54          7.54          +1.366%    +1.366%    gloom-independent 
+PERP:ADA     Binance USD-M  0.12980       0.12980       0.12890       0.12890       +0.698%    +0.698%    gloom-independent 
+HL:BTC       Hyperliquid    47561.50      47561.50      44007.00      44007.00      +8.077%    +8.077%    gloom-independent 
+HL:ETH       Hyperliquid    1483.05       1483.05       1388.20       1388.20       +6.833%    +6.833%    gloom-independent 
+HL:SOL       Hyperliquid    61.52         61.52         58.75         58.75         +4.714%    +4.704%    gloom-independent 
+HL:XRP       Hyperliquid    0.78121       0.78126       0.74107       0.74107       +5.417%    +5.423%    gloom-independent 
+HL:DOGE      Hyperliquid    0.04965       0.04965       0.04543       0.04543       +9.286%    +9.291%    gloom-independent 
+HL:HYPE      Hyperliquid    62.62         62.62         60.04         60.04         +4.291%    +4.291%    gloom-independent 
+
+tickers checked : 40
+  Yahoo            19/19 matched
+  Binance Spot     7/7 matched
+  Binance USD-M    8/8 matched
+  Hyperliquid      6/6 matched
+venue drift     : 0 ticker(s) had a venue reference move >=0.05pp across the read window
+tick-only rows  : 0 (same baseline, price moved one tick between reads)
+mismatches      : 0
+tolerance       : price 0.1% · change 0.05 percentage points
+providerIds     : gloom-independent

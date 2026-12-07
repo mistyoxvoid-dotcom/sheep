@@ -1,0 +1,233 @@
+import type { AssetDataProvider } from "gloomberb/types/data-provider";
+import type { PricePoint, Quote, TickerFinancials } from "gloomberb/types/financials";
+import type { InstrumentSearchResult } from "gloomberb/types/instrument";
+import type { TimeRange } from "gloomberb/time-series";
+import { binanceFuturesBars, binanceFuturesQuote } from "./venues/binance-futures.ts";
+import { binanceSpotBars, binanceSpotQuote, type VenueQuote } from "./venues/binance-spot.ts";
+import { hyperliquidDailyBars, hyperliquidQuote } from "./venues/hyperliquid.ts";
+import { yahooDailyBars, yahooFxRate, yahooQuote, yahooSearch } from "./venues/yahoo.ts";
+import { targetOf, VENUE_NAMES, type Target } from "./symbols.ts";
+
+/** The provider id a quote reports, and the source id the router routes on. */
+export const PROVIDER_ID = "gloom-independent";
+
+/** The provider's name as a reader sees it. */
+export const PROVIDER_NAME = "Gloom Independent";
+
+/** Priority 10: ahead of Gloom Cloud (100) and of any marketplace data plugin (default 1000). */
+export const PROVIDER_PRIORITY = 10;
+
+const QUOTE_TTL_MS = 4000;
+const HISTORY_TTL_MS = 60_000;
+
+interface Cached<T> {
+  at: number;
+  value: T;
+}
+
+const quoteCache = new Map<string, Cached<VenueQuote>>();
+const historyCache = new Map<string, Cached<PricePoint[]>>();
+
+/**
+ * Drops every cached read. The CLI never needs this (a 4-second quote cache is the point), but a
+ * verification run does: it has to compare a read taken now, not one taken a moment ago.
+ */
+export function resetCaches(): void {
+  quoteCache.clear();
+  historyCache.clear();
+}
+
+function cacheKey(target: Target): string {
+  return `${target.venue}:${target.symbol}`;
+}
+
+async function cachedQuote(target: Target): Promise<VenueQuote> {
+  const key = cacheKey(target);
+  const hit = quoteCache.get(key);
+  if (hit && Date.now() - hit.at < QUOTE_TTL_MS) return hit.value;
+  const value = await readVenue(target);
+  quoteCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+async function readVenue(target: Target): Promise<VenueQuote> {
+  switch (target.venue) {
+    case "binance-spot": return await binanceSpotQuote(target);
+    case "binance-futures": return await binanceFuturesQuote(target);
+    case "hyperliquid": return await hyperliquidQuote(target);
+    case "yahoo": return await yahooQuote(target);
+  }
+}
+
+/** Bars for a listing, oldest first, from whichever venue prices it. */
+async function readBars(target: Target, days: number): Promise<Array<{ start: number; close: number }>> {
+  switch (target.venue) {
+    case "binance-spot": return await binanceSpotBars(target.symbol, days);
+    case "binance-futures": return await binanceFuturesBars(target.symbol, days);
+    case "hyperliquid": return await hyperliquidDailyBars(target.symbol, days);
+    case "yahoo": {
+      const bars = await yahooDailyBars(target.symbol, days);
+      return bars.map((bar) => ({ start: bar.start, close: bar.close }));
+    }
+  }
+}
+
+/** How many daily bars a chart range asks for. */
+export function daysForRange(range: TimeRange): number {
+  const text = String(range).toLowerCase();
+  if (text.startsWith("1d") || text === "d" || text === "day") return 2;
+  if (text.startsWith("5d") || text.startsWith("1w")) return 7;
+  if (text.startsWith("1m") || text.startsWith("mo")) return 31;
+  if (text.startsWith("3m")) return 92;
+  if (text.startsWith("6m")) return 183;
+  if (text.startsWith("1y") || text === "y" || text === "year") return 365;
+  if (text.startsWith("2y")) return 730;
+  if (text.startsWith("5y")) return 1826;
+  if (text.startsWith("max")) return 1000;
+  const digits = Number(text.replace(/[^0-9]/g, ""));
+  return Number.isFinite(digits) && digits > 0 ? Math.min(digits, 1000) : 31;
+}
+
+/**
+ * Turns one venue reading into a host quote.
+ *
+ * `symbol` echoes the listing exactly as the host asked for it (`PERP:ETH` stays `PERP:ETH` through the
+ * parser's expansion only if the host passed that; otherwise it is the contract). `exchangeName` keeps the
+ * listing's own exchange and `priceVenue` names the venue that actually priced it: the two are never
+ * collapsed, because "ETH" and "Hyperliquid" answer different questions.
+ */
+export function toQuote(venueQuote: VenueQuote, target: Target): Quote {
+  const now = Date.now();
+  const quote: Quote = {
+    symbol: target.requested,
+    providerId: PROVIDER_ID,
+    price: venueQuote.price,
+    currency: venueQuote.currency,
+    change: venueQuote.change,
+    changePercent: venueQuote.changePercent,
+    lastUpdated: venueQuote.lastUpdated,
+    receivedAt: now,
+    retrievedAt: now,
+    priceVenue: venueQuote.venue,
+    name: venueQuote.name,
+    ...(venueQuote.previousClose !== null ? { previousClose: venueQuote.previousClose } : {}),
+    ...(target.exchange ? { exchangeName: target.exchange, listingExchangeName: target.exchange } : {}),
+    ...(venueQuote.high !== undefined ? { high: venueQuote.high } : {}),
+    ...(venueQuote.low !== undefined ? { low: venueQuote.low } : {}),
+    ...(venueQuote.volume !== undefined ? { volume: venueQuote.volume } : {}),
+    ...(venueQuote.mark !== undefined ? { mark: venueQuote.mark } : {}),
+    ...(venueQuote.indexPrice !== undefined ? { indexPrice: venueQuote.indexPrice } : {}),
+    ...(venueQuote.marketState ? { marketState: venueQuote.marketState as Quote["marketState"] } : {}),
+  };
+  if (venueQuote.extended) {
+    const { price, change, changePercent, session } = venueQuote.extended;
+    if (session === "pre") {
+      quote.preMarketPrice = price;
+      quote.preMarketChange = change;
+      quote.preMarketChangePercent = changePercent;
+    } else {
+      quote.postMarketPrice = price;
+      quote.postMarketChange = change;
+      quote.postMarketChangePercent = changePercent;
+    }
+    quote.extendedSessionPrint = true;
+  }
+  return quote;
+}
+
+/**
+ * The independent market-data provider: no Gloom Cloud, no fallback. Every read is answered from the
+ * venue's own API or it fails loudly, because a silent fallback is how a "live" price ends up delayed.
+ */
+export function createIndependentProvider(): AssetDataProvider {
+  return {
+    id: PROVIDER_ID,
+    name: PROVIDER_NAME,
+    priority: PROVIDER_PRIORITY,
+
+    canProvide(ticker: string, exchange?: string): boolean {
+      return targetOf(ticker, exchange) !== null;
+    },
+
+    primaryMarketSourceName(): string {
+      return PROVIDER_NAME;
+    },
+
+    async getQuote(ticker: string, exchange?: string): Promise<Quote> {
+      if (process.env.SHEEP_DEBUG) {
+        console.error(`[sheep] getQuote(${JSON.stringify(ticker)}, ${JSON.stringify(exchange)})`);
+      }
+      const target = targetOf(ticker, exchange);
+      if (!target) {
+        throw new Error(`No quote provider available for ${ticker}${exchange ? `:${exchange}` : ""} (asked as ${JSON.stringify({ ticker, exchange })})`);
+      }
+      const quote = toQuote(await cachedQuote(target), target);
+      if (process.env.SHEEP_DEBUG) console.error(`[sheep] quote ${JSON.stringify(quote)}`);
+      return quote;
+    },
+
+    async getTickerFinancials(ticker: string, exchange?: string): Promise<TickerFinancials> {
+      const quote = await this.getQuote(ticker, exchange);
+      return {
+        quote,
+        annualStatements: [],
+        quarterlyStatements: [],
+        priceHistory: [],
+      };
+    },
+
+    async getPriceHistory(ticker: string, exchange: string, range: TimeRange): Promise<PricePoint[]> {
+      const target = targetOf(ticker, exchange);
+      if (!target) return [];
+      const days = daysForRange(range);
+      const key = `${cacheKey(target)}:${days}`;
+      const hit = historyCache.get(key);
+      if (hit && Date.now() - hit.at < HISTORY_TTL_MS) return hit.value;
+      const bars = await readBars(target, days);
+      const points: PricePoint[] = bars.map((bar) => ({
+        date: new Date(bar.start),
+        close: bar.close,
+        priceVenue: VENUE_NAMES[target.venue],
+      }));
+      historyCache.set(key, { at: Date.now(), value: points });
+      return points;
+    },
+
+    async getExchangeRate(fromCurrency: string): Promise<number> {
+      return await yahooFxRate(fromCurrency);
+    },
+
+    /**
+     * The description a story's page carries in its `description` metadata. The panes ask for this lazily
+     * when a row is selected; a page without one answers null rather than inventing a summary.
+     */
+    async getArticleSummary(url: string): Promise<string | null> {
+      try {
+        const response = await fetch(url, {
+          headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!response.ok) return null;
+        const html = await response.text();
+        const match = /<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([^"']+)["']/i.exec(html)
+          ?? /<meta[^>]+content=["']([^"']+)["'][^>]+(?:name|property)=["'](?:description|og:description)["']/i.exec(html);
+        const text = match?.[1]?.replace(/\s+/g, " ").trim();
+        return text && text.length > 0 ? text : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async search(query: string): Promise<InstrumentSearchResult[]> {
+      const rows = await yahooSearch(query);
+      return rows.map((row) => ({
+        providerId: PROVIDER_ID,
+        symbol: row.symbol,
+        name: row.name,
+        exchange: row.exchange,
+        type: row.type,
+        ...(row.currency ? { currency: row.currency } : {}),
+      }));
+    },
+  };
+}

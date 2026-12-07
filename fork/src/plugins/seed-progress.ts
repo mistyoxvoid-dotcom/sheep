@@ -1,0 +1,66 @@
+import type { AppConfig, PluginSeedFailure } from "../types/config";
+import { logFailure } from "../utils/log-failure";
+
+/**
+ * The plugins this launch is installing because they moved out of Gloom into their own repositories
+ * (extracted-plugins.ts), as the app sees them.
+ */
+
+export interface PluginSeedNotice {
+  body: string;
+  type: "error" | "info";
+}
+
+export type PluginSeedRecord = Pick<AppConfig, "seededPlugins" | "pluginSeedFailure">;
+
+/** What a seed's result leaves to record: the plugins it could not install, sorted, or nothing. */
+export function pluginSeedFailure(failedIds: readonly string[], gitMissing: boolean): PluginSeedFailure | undefined {
+  return failedIds.length > 0 ? { plugins: [...new Set(failedIds)].sort(), gitMissing } : undefined;
+}
+
+export interface PluginSeedEntry {
+  id: string;
+  name: string;
+  state: "installing" | "installed" | "failed";
+  /** Its folder once installed, and the sibling plugins it brought along. */
+  directory?: string;
+  peers?: string[];
+}
+
+export interface PluginSeedProgress {
+  /** Grows with every change, so a snapshot that arrives late is ignored. */
+  seq: number;
+  plugins: PluginSeedEntry[];
+  /** Set once every install is over: what the config records, and what to tell the user. */
+  outcome?: { record: PluginSeedRecord; notice: PluginSeedNotice | null };
+}
+
+/** Whether two recorded seed failures are the same: the same plugins, for the same reason. */
+export function samePluginSeedFailure(a: PluginSeedFailure | undefined, b: PluginSeedFailure | undefined): boolean {
+  return a?.gitMissing === b?.gitMissing && (a?.plugins ?? []).join() === (b?.plugins ?? []).join();
+}
+
+let progress: PluginSeedProgress | null = null;
+const listeners = new Set<() => void>();
+
+/** Adopts a snapshot unless an equal or newer one is already here. */
+export function publishPluginSeedProgress(next: PluginSeedProgress): void {
+  if (progress && next.seq <= progress.seq) return;
+  progress = next;
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch (error) {
+      logFailure("plugin-seed", "A plugin restore progress listener failed")(error);
+    }
+  }
+}
+
+export function getPluginSeedProgress(): PluginSeedProgress | null {
+  return progress;
+}
+
+export function subscribePluginSeed(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}

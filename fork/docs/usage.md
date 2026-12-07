@@ -1,0 +1,75 @@
+# User guide
+
+[Back to README](../README.md) · [Function catalog](https://gloom.sh/docs/functions)
+
+Run `HELP` inside the app for a searchable index of every command and shortcut, or `DOCS <function>` (for example `DOCS OMON`) for per-function help.
+
+## Navigation and keyboard
+
+- `Ctrl+P` opens the command bar. Type a function code (`DES AAPL`, `GP NVDA`, `OMON SPY`, `FA MSFT`, `EQS`) or search by keyword.
+- `` ` `` opens quick ticker search (supports exchange qualification like `7203:JPX` or `0700:HKEX`, crypto pairs, futures, and FX).
+- `Alt+H/J/K/L` (or arrow keys) moves focus between panes; `Ctrl+W` closes a pane; `F11` toggles fullscreen on the focused pane.
+- Press `?` inside any pane to open its documentation; press `r` to refresh; press `,` for pane settings.
+- Link panes by colour group from the pane header so picking a ticker in a watchlist or screener updates linked charts and research panes together.
+- Run **Tidy Windows** from the command bar to tile floating panes cleanly, or `LAY` to save and switch named workspace layouts.
+- In tmux, or any terminal without the kitty keyboard protocol, `Ctrl+Shift` shortcuts arrive as plain `Ctrl`, so each also answers to `Alt` and the same letter (`Alt+G` tidies windows, `Alt+F` fills the window with the focused pane). The status bar and pane menus show that form there.
+
+## Core workflows
+
+- **Company research (`DES`, `FA`, `ANR`, `FIL`, `INS`, `HDS`, `ERN`, `RV`, `SPLC`):** overview, financial statements, analyst estimates, SEC/global filings, insider trades, institutional holders, earnings transcripts, peer comps, and supply chain.
+- **Charts (`GP`, `GIP`, `COMP`, `RRG`, `SEAS`):** multi-series overlays, custom ratios (`AAPL/SPY`), technical studies, horizontal alerts, drawings, and Kitty-protocol crisp graphics in supported terminals.
+- **Options and volatility (`OMON`, `OSA`, `OVDV`, `HVG`, `VIX`, `CSP`, `COLLAR`):** live chains, scenario P&L, skew/term-structure surfaces, realized vs implied volatility, and strategy screens.
+- **Markets and macro (`MOST`, `WEI`, `GC`, `AUCT`, `TRACE`, `CTM`, `FXC`, `ECON`, `ECO`):** movers, global equity indices, Treasury yield curves and auctions, corporate bonds, futures curves, FX matrix, and economic calendar.
+- **Screening and backtesting (`EQS`, `SCAN`, `BT`, `PORT`, `MARS`):** fundamental/technical screener, live scanners, rule-based backtests, and portfolio risk/attribution.
+- **News and disclosures (`N`, `DISC`, `CATL`):** market and ticker news, Asia/global exchange filings, and upcoming catalysts.
+
+## Watchlists, portfolios, and brokers
+
+- Add tickers to a watchlist (`AW AAPL` or press `a` in a watchlist pane; paste comma- or newline-separated lists directly).
+- Pasted lists skip prices and dates, and aliases of the same listing add only one row. Use `SYMBOL:EXCHANGE` to choose a specific listing.
+- A watchlist's **As of** column dates each price separately, even when markets close at different times.
+- Track holdings in manual portfolios (`PF`) or connect brokerages in `BR` (SnapTrade, Interactive Brokers, Public, Robinhood, SimpleFIN, and external broker plugins).
+- Import positions from broker CSV exports or 13F filings via the portfolio pane menu.
+- Multi-currency portfolios convert into your `baseCurrency` (`gloom config set baseCurrency EUR`), track cash, dividends/DRIP, short positions, and target-weight rebalancing.
+- See [Trading](trading.md) for placing and managing broker orders.
+
+## CLI
+
+Every major function also runs headlessly from the shell for scripts and agents:
+
+```bash
+gloom quote AAPL MSFT                # live or delayed quotes
+gloom quote AAPL --json              # machine-readable JSON
+gloom fn DES NVDA                    # company research report
+gloom fn FA AAPL --period annual --csv
+gloom shot GP NVDA --out nvda.png    # render a pane to PNG
+gloom catalog                        # list all functions and options
+gloom config list                    # view settings
+gloom config set timezone Asia/Tokyo
+gloom doctor                         # verify config, DB, and plugins
+```
+
+Pass `--json` or `--csv` to any command (`gloom config set csvDecimal comma` switches CSV exports to semicolon-delimited decimal-comma format for European spreadsheets).
+
+## How current a report is
+
+Every CLI report (`gloom quote`, `gloom fn`) and pane footer surfaces freshness explicitly rather than hiding stale data:
+
+- **Live / real-time:** current session data with timestamp in UTC (plus your configured `timezone` in CLI text output).
+- **Delayed:** marked with `◷15m` (or source delay) when using the free delayed feed.
+- **Closed / settlement:** prior close or exchange settlement price with its trading date.
+- **Stale / cached:** clearly flagged when an upstream refresh failed and a saved copy is shown instead.
+- **Incomplete / preview:** `complete: false` in JSON output and a lock/preview note in text output whenever a dataset is partial or requires a higher plan.
+
+## Gloom Cloud, Chat, Teams, and AI
+
+- **Gloom Cloud (`ACM`):** optional account for cloud workspace sync, higher free rate limits, Plus (real-time quotes and news), and Pro (extended research datasets). See [Open source and Gloom Cloud](open-source.md).
+- **Chat (`CHAT`) and Teams (`TEAM`):** real-time rooms, direct messages, and team-shared layouts, watchlists, and research theses (`THESIS`).
+- **Ask Gloom (`ASKG`):** research assistant backed by Gloom's function tools; or install `gloom-sh/gloom-byok-ai` to use your own OpenAI/Anthropic/Google API keys.
+- **MCP (`MCP`) and Remote Control (`gloom remote help`):** expose Gloom's research tools to Claude Code, Codex, Cursor, or scripts, or inspect and drive a running terminal/desktop window locally.
+
+## Plugins and configuration
+
+- Open the plugin directory (`PLUGINS`) or run `gloom install <owner/repo>` to add community or official plugins (such as `gloom-sh/gloom-tv`, `gloom-sh/gloom-polls`, `gloom-sh/gloom-prediction-markets`).
+- Disable any toggleable built-in or external plugin from `PLUGINS` or via `disabledPlugins` in `config.json`.
+- See [Installation](installation.md) for data directory locations (`GLOOMBERB_HOME`) and [Telemetry](telemetry.md) for turning off crash reports or usage counts.

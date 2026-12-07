@@ -1,0 +1,138 @@
+import { expect, test } from "bun:test";
+import { matchesNavigationKey } from "./navigation";
+import { coreActionOnChord, matchKeybinding, resolveKeybindings } from "./resolve";
+import { advertisedChord } from "./labels";
+import { legacyTerminalSends } from "./terminal-keys";
+import { parseKeyChord, serializeKeyChord } from "./chord";
+import { applyKeybindingCliSet } from "../../cli/commands/keybindings";
+import { createDefaultConfig } from "../../types/config";
+import { listCursorMove } from "../../components/ui/list-view";
+import { pageCursorTarget } from "../../components/ui/page-cursor";
+import { directionFromWindowEditKey } from "../../components/layout/window-edit/mode";
+import { positionsEscape, positionsSkipKey } from "../../components/onboarding/onboarding-keyboard";
+
+const bindings = resolveKeybindings({ actions: {
+  "navigate-left": ["C", "Left"], "navigate-right": "T",
+  "navigate-up": "é", "navigate-down": "è",
+} });
+
+test("navigation overrides replace defaults, stay local and preserve explicit arrows", () => {
+  expect(bindings.issues).toEqual([]);
+  expect(matchesNavigationKey(bindings, "left", { name: "c" })).toBe(true);
+  expect(matchesNavigationKey(bindings, "left", { name: "h" })).toBe(false);
+  expect(matchesNavigationKey(bindings, "left", { name: "left" })).toBe(true);
+  expect(matchesNavigationKey(bindings, "right", { name: "right" })).toBe(false);
+  expect(matchKeybinding(bindings, { name: "c" })).toBeNull();
+  expect(matchesNavigationKey(resolveKeybindings({ actions: { "navigate-left": null } }), "left", { name: "left" })).toBe(false);
+  expect(directionFromWindowEditKey({ name: "c", shift: true }, bindings)).toBe("left");
+  expect(directionFromWindowEditKey({ name: "h" }, bindings)).toBeNull();
+});
+
+test("list navigation honours non-US letters and leaves text and editing in a field", () => {
+  const rows = [{}, { disabled: true }, {}];
+  expect(listCursorMove({ name: "è" }, 2, bindings)?.(rows, 0)).toBe(2);
+  expect(listCursorMove({ name: "é" }, 2, bindings)?.(rows, 2)).toBe(0);
+  expect(listCursorMove({ name: "j" }, 2, bindings)).toBeNull();
+  expect(listCursorMove({ name: "è", targetEditable: true }, 2, bindings)).toBeNull();
+  const defaults = resolveKeybindings(undefined);
+  expect(listCursorMove({ name: "down", targetEditable: true }, 2, defaults)?.(rows, 0)).toBe(2);
+  expect(matchesNavigationKey(defaults, "left", { name: "left", targetEditable: true })).toBe(false);
+});
+
+test("a page moves by the rows the screen shows, headers and disabled rows among them, and never past one it did not show", () => {
+  const header = { disabled: true };
+  // A header every third row: a page of 4 screen rows is 4 rows, not 4 selectable ones.
+  const rows = [header, {}, {}, header, {}, {}, header, {}, {}, header, {}, {}];
+  const defaults = resolveKeybindings(undefined);
+  const pageDown = listCursorMove({ name: "pagedown" }, 4, defaults)!;
+  const pageUp = listCursorMove({ name: "pageup" }, 4, defaults)!;
+  expect(pageDown(rows, 1)).toBe(5);
+  expect(pageDown(rows, 5)).toBe(8);
+  expect(pageDown(rows, 8)).toBe(11);
+  expect(pageDown(rows, 11)).toBe(11);
+  expect(pageUp(rows, 11)).toBe(7);
+  expect(pageUp(rows, 2)).toBe(1);
+  // Where every row a page reaches is a header, the next selectable row past it.
+  expect(pageCursorTarget((index) => index === 0 || index === 9, 10, 0, 1, 3)).toBe(9);
+  expect(pageCursorTarget(() => false, 10, 4, -1, 3)).toBe(4);
+});
+
+test("window mode keeps arrows and acceleration over an editable target without taking letters", () => {
+  expect(directionFromWindowEditKey({ name: "left", targetEditable: true })).toBe("left");
+  expect(directionFromWindowEditKey({ name: "up", shift: true, targetEditable: true })).toBe("up");
+  expect(directionFromWindowEditKey({ name: "h", targetEditable: true })).toBeNull();
+  expect(directionFromWindowEditKey({ name: "c", targetEditable: true }, bindings)).toBeNull();
+});
+
+test("navigation conflicts are rejected in the CLI and hand-edited collisions keep global precedence", () => {
+  const config = createDefaultConfig(":memory:");
+  expect(applyKeybindingCliSet(config, "keybindings.actions.navigate-right", "R")).toMatchObject({ ok: false });
+  expect(applyKeybindingCliSet(config, "keybindings.actions.navigate-right", "T Right")).toMatchObject({ ok: true });
+  expect(coreActionOnChord(bindings, parseKeyChord("C")!)?.id).toBe("navigate-left");
+  const conflict = resolveKeybindings({ actions: { "navigate-right": "R" } });
+  expect(conflict.issues).toContainEqual(expect.objectContaining({ kind: "conflict", targets: ["refresh-ticker", "navigate-right"] }));
+  expect(matchesNavigationKey(conflict, "right", { name: "r" })).toBe(false);
+  expect(matchKeybinding(conflict, { name: "r" })).toMatchObject({ id: "refresh-ticker" });
+});
+
+test("only an explicit layout binding accepts shifted Bépo digits decoded from the terminal protocol", async () => {
+  const { parseKeypress } = await import("@opentui/core");
+  const { toKeyEventLike } = await import("../../renderers/opentui/host");
+  const defaults = resolveKeybindings(undefined, { host: "terminal" });
+  const shifted = resolveKeybindings({ actions: { "switch-layout": ["CmdOrCtrl+Shift+Digit", "Alt+Shift+Digit"] } });
+  // Unshifted double quote, shifted 1, and Ctrl+Shift in kitty's encoding.
+  const parsed = parseKeypress("\x1b[34:49;6u", { useKittyKeyboard: true })!;
+  expect(parsed).toMatchObject({ name: '"', sequence: "1", ctrl: true, shift: true });
+  expect(matchKeybinding(defaults, toKeyEventLike(parsed))).toBeNull();
+  expect(matchKeybinding(shifted, toKeyEventLike(parsed))).toMatchObject({ id: "switch-layout", digit: 1 });
+  const alt = parseKeypress("\x1b[34:49;4u", { useKittyKeyboard: true })!;
+  expect(matchKeybinding(defaults, toKeyEventLike(alt))).toBeNull();
+  expect(matchKeybinding(shifted, toKeyEventLike(alt))).toMatchObject({ id: "switch-layout", digit: 1 });
+  expect(matchKeybinding(defaults, { name: "1", meta: true, shift: true })).toBeNull();
+});
+
+test("a terminal that sends Control+Shift as Control alone (tmux) is told, and takes, each Ctrl+Shift action's Alt letter", () => {
+  const terminal = resolveKeybindings(undefined, { host: "terminal" });
+  for (const [id, letter] of [["tidy-windows", "g"], ["pane-fullscreen", "f"], ["window-move-mode", "m"], ["layout-redo", "z"]] as const) {
+    expect(advertisedChord(terminal, id, "terminal")).toMatchObject({ key: letter, shift: true, primary: true });
+    const sendable = advertisedChord(terminal, id, "terminal", { legacyTerminal: true })!;
+    expect(sendable).toMatchObject({ key: letter, alt: true, shift: false, ctrl: false, primary: false });
+    expect(legacyTerminalSends(sendable)).toBe(true);
+    expect(matchKeybinding(terminal, { name: letter, alt: true })).toMatchObject({ id });
+  }
+  // A key the user bound keeps it: a command or another action's own keys win the terminal's Alt letter, unreported,
+  // the action keeps its Ctrl+Shift chord, and a command may be captured on one.
+  const bound = resolveKeybindings({ commands: { "Alt+G": "ECO US" }, actions: { "pane-close": ["Alt+F"] } }, { host: "terminal" });
+  expect(matchKeybinding(bound, { name: "g", alt: true })).toMatchObject({ kind: "command" });
+  expect(matchKeybinding(bound, { name: "f", alt: true })).toMatchObject({ id: "pane-close" });
+  expect(bound.issues.filter((issue) => issue.kind === "conflict")).toEqual([]);
+  expect(bound.actionsById.get("tidy-windows")!.chords.map(serializeKeyChord)).toEqual(["CmdOrCtrl+Shift+G"]);
+  expect(matchKeybinding(bound, { name: "m", alt: true })).toMatchObject({ id: "window-move-mode" });
+  expect(coreActionOnChord(terminal, parseKeyChord("Alt+M")!, undefined, { command: true })).toBeNull();
+  expect(legacyTerminalSends(parseKeyChord("CmdOrCtrl+Shift+G")!)).toBe(false);
+  expect(legacyTerminalSends(parseKeyChord("Ctrl+PageDown")!)).toBe(true);
+  // Every terminal action on a Control+Shift chord has one a legacy terminal sends.
+  for (const action of terminal.actionsById.values()) {
+    if (action.chords.some((chord) => chord.shift && (chord.ctrl || chord.primary) && /^[a-z]$/.test(chord.key))) {
+      expect(action.chords.some((chord) => legacyTerminalSends(chord)), action.id).toBe(true);
+    }
+  }
+});
+
+// The first run's portfolio step showed Esc on Skip while Esc, with a ticker typed, only left the Ticker field.
+test("Esc on setup's portfolio step presses Skip wherever Skip shows Esc, and a letter shows only outside the field", () => {
+  for (const rerun of [false, true]) for (const desktop of [false, true]) for (const editingField of [false, true]) {
+    const label = JSON.stringify({ rerun, desktop, editingField });
+    const shown = positionsSkipKey({ editingField, rerun, desktop });
+    const escape = positionsEscape({ editingField, positionCount: 0, rerun, submitting: false });
+    if (shown === "Esc") expect(escape, label).toBe("skip");
+    if (shown && shown !== "Esc") expect(editingField, label).toBe(false);
+    // The first run, holding nothing, skips from the field too; a run from Settings leaves the field, then setup.
+    expect(escape, label).toBe(rerun ? editingField ? "leave-field" : "leave-setup" : "skip");
+  }
+  // While a typed ticker is looked up Skip is disabled, so Esc only leaves the field; holding a position, it leaves
+  // the field and then setup.
+  expect(positionsEscape({ editingField: true, positionCount: 0, rerun: false, submitting: true })).toBe("leave-field");
+  expect(positionsEscape({ editingField: true, positionCount: 1, rerun: false, submitting: false })).toBe("leave-field");
+  expect(positionsEscape({ editingField: false, positionCount: 1, rerun: false, submitting: false })).toBe("leave-setup");
+});

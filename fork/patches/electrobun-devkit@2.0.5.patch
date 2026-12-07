@@ -1,0 +1,672 @@
+diff --git a/api/preload/encryption.ts b/api/preload/encryption.ts
+index 8cf3ab6ce..0f70f2107 100644
+--- a/api/preload/encryption.ts
++++ b/api/preload/encryption.ts
+@@ -3,27 +3,30 @@
+ 
+ import "./globals.d.ts";
+ 
++// Native base64 where the engine has it (WebKit since Safari 18.2, Chromium
++// since 140); the fallbacks copy bytes in a loop and join strings in chunks.
++// Splitting the decoded string into an array of characters, or growing a
++// string one byte at a time, costs tens of milliseconds per megabyte on the
++// main thread, and every message from the host is decrypted here.
+ function base64ToUint8Array(base64: string): Uint8Array {
++	const native = Uint8Array as unknown as { fromBase64?: (value: string) => Uint8Array };
++	if (typeof native.fromBase64 === "function") return native.fromBase64(base64);
+ 	const binary = atob(base64);
+-	if (window.__electrobunPlatform === "linux") {
+-		// WebKitGTK becomes allocation-bound on large RPC bursts if every byte
+-		// is first expanded into a split/map array.
+-		const bytes = new Uint8Array(binary.length);
+-		for (let i = 0; i < binary.length; i++) {
+-			bytes[i] = binary.charCodeAt(i);
+-		}
+-		return bytes;
++	const bytes = new Uint8Array(binary.length);
++	for (let i = 0; i < binary.length; i++) {
++		bytes[i] = binary.charCodeAt(i);
+ 	}
+-
+-	return new Uint8Array(binary.split("").map((char) => char.charCodeAt(0)));
++	return bytes;
+ }
+ 
+ function uint8ArrayToBase64(uint8Array: Uint8Array): string {
+-	let binary = "";
+-	for (let i = 0; i < uint8Array.length; i++) {
+-		binary += String.fromCharCode(uint8Array[i]!);
++	const native = (uint8Array as unknown as { toBase64?: () => string }).toBase64;
++	if (typeof native === "function") return native.call(uint8Array);
++	const parts: string[] = [];
++	for (let i = 0; i < uint8Array.length; i += 32768) {
++		parts.push(String.fromCharCode.apply(null, uint8Array.subarray(i, i + 32768) as unknown as number[]));
+ 	}
+-	return btoa(binary);
++	return btoa(parts.join(""));
+ }
+ 
+ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+diff --git a/api/sdks/main/core/Updater.ts b/api/sdks/main/core/Updater.ts
+index 4c47ed9d2..fde979421 100644
+--- a/api/sdks/main/core/Updater.ts
++++ b/api/sdks/main/core/Updater.ts
+@@ -7,6 +7,7 @@ import {
+ 	read,
+ 	fchmodSync,
+ 	fstatSync,
++	fsync,
+ 	fsyncSync,
+ 	lstatSync,
+ 	mkdirSync,
+@@ -323,6 +324,39 @@ let updateInfo: UpdateInfo = {
+ 	error: "",
+ };
+ let checkedManifest: UpdateManifestV1 | undefined;
++
++// Where updates are fetched from when it is not the channel and baseUrl that
++// version.json names: a release whose files carry another prefix (`nightly-*`)
++// under its own URL. Only the URLs read it. The manifest is still checked
++// against the installed build's identity and channel, and the app data
++// folder and the "dev" check keep that channel too.
++let updateSource: { channel: string; baseUrl: string } | null = null;
++
++function updateSourceBaseUrl(info: LocalUpdateInfo): string {
++	return updateSource?.baseUrl ?? info.baseUrl;
++}
++
++/** The prefix of the source's files: `<channel>-<os>-<arch>`. */
++function updateSourcePrefix(
++	channel: BuildEnvironment,
++	os: SupportedOS,
++	arch: SupportedArch,
++): string {
++	if (!updateSource) return getPlatformPrefix(channel, os, arch);
++	return `${updateSource.channel}-${os}-${arch}`;
++}
++
++/**
++ * The manifest names its archive under the channel it was built for; a
++ * source that carries the files under its own prefix has it under that one.
++ */
++function updateSourceArtifactFile(manifest: UpdateManifestV1): string {
++	const built = `${manifest.channel}-`;
++	if (!updateSource || !manifest.artifact.file.startsWith(built)) {
++		return manifest.artifact.file;
++	}
++	return `${updateSource.channel}-${manifest.artifact.file.slice(built.length)}`;
++}
+ let checkInFlight: Promise<UpdateInfo> | undefined;
+ let downloadInFlight: Promise<void> | undefined;
+ let applyInFlight: Promise<void> | undefined;
+@@ -679,6 +713,56 @@ function atomicWriteJson(path: string, value: unknown): void {
+ 	atomicWriteFile(path, new TextEncoder().encode(`${JSON.stringify(value)}\n`));
+ }
+ 
++/**
++ * `syncFile` without holding this thread while the disk takes a bundle
++ * hundreds of megabytes large: the app's windows keep answering.
++ */
++async function syncFileOffThread(path: string): Promise<void> {
++	const fileDescriptor = openSync(path, fsConstants.O_RDWR);
++	try {
++		await syncDescriptorOffThread(fileDescriptor);
++	} finally {
++		closeSync(fileDescriptor);
++	}
++}
++
++function syncDescriptorOffThread(fileDescriptor: number): Promise<void> {
++	return new Promise((resolve, reject) => {
++		fsync(fileDescriptor, (error) => (error ? reject(error) : resolve()));
++	});
++}
++
++/**
++ * Runs one of the update's tools (zig-zstd, bspatch) without holding this
++ * thread while it unpacks or patches a bundle: the app's windows keep
++ * answering meanwhile. Fails as execFileSync did, naming the command.
++ */
++async function runUpdateTool(
++	executable: string,
++	args: readonly string[],
++	options: { timeoutMs?: number; keepStderr?: boolean } = {},
++): Promise<void> {
++	const child = Bun.spawn([executable, ...args], {
++		stdin: "ignore",
++		stdout: "ignore",
++		stderr: options.keepStderr ? "pipe" : "ignore",
++		windowsHide: true,
++		...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
++	});
++	const [code, stderr] = await Promise.all([
++		child.exited,
++		options.keepStderr && child.stderr instanceof ReadableStream
++			? new Response(child.stderr).text()
++			: Promise.resolve(""),
++	]);
++	if (code !== 0) {
++		const detail = stderr.trim().slice(-64 * 1024);
++		throw new Error(
++			`Command failed: ${[executable, ...args].join(" ")} (${child.signalCode ?? `exit ${code}`})${detail ? `\n${detail}` : ""}`,
++		);
++	}
++}
++
+ export function syncFile(path: string): void {
+ 	// Cottontail's Windows fsync path requires a read/write handle. Opening an
+ 	// otherwise valid update file read-only can surface EBADF at the durability
+@@ -1164,7 +1248,7 @@ export async function downloadResponseToFile(
+ 			} catch {}
+ 			throw error;
+ 		}
+-		fsyncSync(fileDescriptor);
++		await syncDescriptorOffThread(fileDescriptor);
+ 		closeSync(fileDescriptor);
+ 		fileDescriptor = undefined;
+ 		return bytesDownloaded;
+@@ -1228,24 +1312,21 @@ async function downloadArtifact(
+ type DeltaPatchExecutor = (
+ 	executable: string,
+ 	args: readonly string[],
+-) => void;
++) => void | Promise<void>;
+ 
+-export function applyDeltaPatch(
++export async function applyDeltaPatch(
+ 	options: {
+ 		bspatchPath: string;
+ 		currentTarPath: string;
+ 		patchPath: string;
+ 		outputPath: string;
+ 	},
+-	execute: DeltaPatchExecutor = (executable, args) => {
+-		execFileSync(executable, [...args], {
+-			stdio: ["ignore", "ignore", "pipe"],
+-			maxBuffer: 64 * 1024,
+-			windowsHide: true,
+-			timeout: 10 * 60_000,
+-		});
+-	},
+-): void {
++	execute: DeltaPatchExecutor = (executable, args) =>
++		runUpdateTool(executable, args, {
++			keepStderr: true,
++			timeoutMs: 10 * 60_000,
++		}),
++): Promise<void> {
+ 	requireRegularFile(options.bspatchPath, "bspatch executable");
+ 	requireRegularFile(options.currentTarPath, "Current update archive");
+ 	requireRegularFile(options.patchPath, "Downloaded update patch");
+@@ -1253,7 +1334,7 @@ export function applyDeltaPatch(
+ 		throw new Error("Refusing to replace an existing patch output");
+ 	}
+ 	try {
+-		execute(options.bspatchPath, [
++		await execute(options.bspatchPath, [
+ 			options.currentTarPath,
+ 			options.outputPath,
+ 			options.patchPath,
+@@ -1262,7 +1343,7 @@ export function applyDeltaPatch(
+ 		if (lstatSync(options.outputPath).size <= 0) {
+ 			throw new Error("Patched update archive is empty");
+ 		}
+-		syncFile(options.outputPath);
++		await syncFileOffThread(options.outputPath);
+ 	} catch (error) {
+ 		rmSync(options.outputPath, { force: true });
+ 		throw error;
+@@ -1773,8 +1854,8 @@ async function checkForUpdateOperation(): Promise<UpdateInfo> {
+ 		return updateInfo;
+ 	}
+ 
+-	const platformPrefix = getPlatformPrefix(info.channel, currentOS, currentArch);
+-	const updateInfoUrl = `${info.baseUrl.replace(/\/+$/, "")}/${platformPrefix}-update.json?${randomBytes(8).toString("hex")}`;
++	const platformPrefix = updateSourcePrefix(info.channel, currentOS, currentArch);
++	const updateInfoUrl = `${updateSourceBaseUrl(info).replace(/\/+$/, "")}/${platformPrefix}-update.json?${randomBytes(8).toString("hex")}`;
+ 	try {
+ 		const response = await fetch(updateInfoUrl, {
+ 			signal: AbortSignal.timeout(30_000),
+@@ -1938,7 +2019,7 @@ export async function preparePatchChainForUpdate(
+ 	const bspatchPath =
+ 		dependencies.bspatchPath ??
+ 		join(dirname(process.execPath), currentOS === "win" ? "bspatch.exe" : "bspatch");
+-	const platformPrefix = getPlatformPrefix(
++	const platformPrefix = updateSourcePrefix(
+ 		channel,
+ 		manifest.platform,
+ 		manifest.arch,
+@@ -1952,7 +2033,7 @@ export async function preparePatchChainForUpdate(
+ 	try {
+ 		while (currentHash !== manifest.hash) {
+ 			const patchNumber = patchesApplied + 1;
+-			patchUrl = getPatchFileUrl(info.baseUrl, platformPrefix, currentHash);
++			patchUrl = getPatchFileUrl(updateSourceBaseUrl(info), platformPrefix, currentHash);
+ 			const pathPrefix = join(
+ 				extractionFolder,
+ 				`.${transactionId}.${patchNumber}.${currentHash}`,
+@@ -2136,8 +2217,8 @@ async function downloadUpdateOperation(): Promise<void> {
+ 		join(extractionFolder, `${manifest.hash}.tar`),
+ 	);
+ 	const artifactUrl = buildUpdateArtifactUrl(
+-		info.baseUrl,
+-		manifest.artifact.file,
++		updateSourceBaseUrl(info),
++		updateSourceArtifactFile(manifest),
+ 	);
+ 	const artifactRequestUrl = addUpdateArtifactCacheBuster(
+ 		artifactUrl,
+@@ -2175,23 +2256,19 @@ async function downloadUpdateOperation(): Promise<void> {
+ 			emitStatus("decompressing", "Decompressing update bundle...", {
+ 				zstdPath,
+ 			});
+-			execFileSync(
+-				zstdPath,
+-				[
+-					"decompress",
+-					"-i",
+-					compressedPath,
+-					"-o",
+-					tarPartialPath,
+-					"--no-timing",
+-				],
+-				{ stdio: "ignore", windowsHide: true },
+-			);
++			await runUpdateTool(zstdPath, [
++				"decompress",
++				"-i",
++				compressedPath,
++				"-o",
++				tarPartialPath,
++				"--no-timing",
++			]);
+ 			requireRegularFile(tarPartialPath, "Decompressed update archive");
+ 			if (lstatSync(tarPartialPath).size <= 0) {
+ 				throw new Error("Decompressed update archive is empty");
+ 			}
+-			syncFile(tarPartialPath);
++			await syncFileOffThread(tarPartialPath);
+ 			publishFileReplacingRegular(tarPartialPath, retainedTarPath);
+ 		}
+ 
+@@ -2388,6 +2465,14 @@ const Updater = {
+ 		onStatusChangeCallback = callback;
+ 		if (callback) scheduleNativeUpdateResultReconciliation();
+ 	},
++	// Checks and downloads from `source` (a file prefix and the URL its files
++	// sit under) until it is set again; null goes back to version.json.
++	setUpdateSource: (source: { channel: string; baseUrl: string } | null): void => {
++		if (source && !/^[a-z0-9][a-z0-9-]*$/.test(source.channel)) {
++			throw new Error(`Invalid update source channel: ${source.channel}`);
++		}
++		updateSource = source;
++	},
+ 	checkForUpdate,
+ 	downloadUpdate,
+ 	applyUpdate,
+diff --git a/api/sdks/main/core/BrowserView.ts b/api/sdks/main/core/BrowserView.ts
+index ced422137..43e8e905c 100644
+--- a/api/sdks/main/core/BrowserView.ts
++++ b/api/sdks/main/core/BrowserView.ts
+@@ -33,6 +33,22 @@ const HOST_MESSAGE_SEND_TURN_MS = 8;
+ const HOST_MESSAGE_SOCKET_AVAILABLE = process.platform !== "win32";
+ const HOST_MESSAGE_RESPONSE_PRIORITY = process.platform === "linux";
+ 
++/**
++ * Where set, runs a script in a webview instead of this thread when it
++ * returns true. On Windows every message to a page goes as a script, and the
++ * native call waits on the thread that runs the windows until it takes it.
++ * `webview` is the native pointer, which a webview made after this one is
++ * removed can reuse; `webviewId` is never reused. `runHere` runs it on this
++ * thread, for a script the runner took and then could not run.
++ */
++type WebviewScriptRunner = (
++	js: string,
++	webviewId: number,
++	webview: number,
++	runHere: () => void,
++) => boolean;
++let webviewScriptRunner: WebviewScriptRunner | null = null;
++
+ function isRpcResponsePacket(message: unknown): boolean {
+ 	return (
+ 		typeof message === "object" &&
+@@ -267,10 +283,22 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
+ 	// so we have to chunk it
+ 	// TODO: is this still needed after switching from named pipes
+ 	executeJavascript(js: string) {
+-		if (!this.ptr || this.isRemoved) {
++		const webview = this.ptr;
++		if (!webview || this.isRemoved) {
++			return;
++		}
++		const runHere = () => ffi.request.evaluateJavascriptWithNoCompletion({ id: this.id, js });
++		if (
++			webviewScriptRunner &&
++			webviewScriptRunner(js, this.id, webview as unknown as number, runHere)
++		) {
+ 			return;
+ 		}
+-		ffi.request.evaluateJavascriptWithNoCompletion({ id: this.id, js });
++		runHere();
++	}
++
++	static setScriptRunner(runner: WebviewScriptRunner | null): void {
++		webviewScriptRunner = runner;
+ 	}
+ 
+ 	loadURL(url: string) {
+diff --git a/api/sdks/main/core/ContextMenu.ts b/api/sdks/main/core/ContextMenu.ts
+index 807fd20e2..9f8bc899e 100644
+--- a/api/sdks/main/core/ContextMenu.ts
++++ b/api/sdks/main/core/ContextMenu.ts
+@@ -7,6 +7,8 @@ import { ffi, type ApplicationMenuItemConfig } from "../proc/native";
+ import electrobunEventEmitter from "../events/eventEmitter";
+ import { roleLabelMap } from "./menuRoles";
+ 
++export { setContextMenuRunner } from "../proc/native";
++
+ type NonDividerMenuItem = {
+ 	type?: "normal";
+ 	label?: string;
+diff --git a/api/sdks/main/proc/native.ts b/api/sdks/main/proc/native.ts
+index 449853c5b..47a5f3961 100644
+--- a/api/sdks/main/proc/native.ts
++++ b/api/sdks/main/proc/native.ts
+@@ -74,9 +74,11 @@ import {
+ 	type Pointer,
+ } from "bun:ffi";
+ import { parseWebviewEventBridgeMessage } from "./eventBridge";
+-import { ffiCStringToString } from "./ffiCString";
++import { ffiCStringToString, toCString } from "./ffiCString";
+ import { rasterizeNativeText } from "./nativeTextBitmap";
+ 
++export { toCString };
++
+ function getElectrobunLibraryPathCandidates(fileName: string) {
+ 	const candidates = new Set<string>();
+ 	candidates.add(join(process.cwd(), fileName));
+@@ -1279,21 +1281,34 @@ function createFfiRequestProxy(ffiRequest: Record<string, Function>): Record<str
+ const core_ = core!;
+ const native_ = native!;
+ 
++/**
++ * Where set, makes a context menu's native call instead of this thread when
++ * it returns true. On Windows that call waits on the thread that runs the
++ * windows, which answers only once the menu closes. `showHere` makes the
++ * call on this thread, for a menu the runner took and then could not show.
++ */
++type ContextMenuRunner = (menuConfig: string, handler: number, showHere: () => void) => boolean;
++let contextMenuRunner: ContextMenuRunner | null = null;
++
++export function setContextMenuRunner(runner: ContextMenuRunner | null): void {
++	contextMenuRunner = runner;
++}
++
+ type DarwinNativeWrapperSymbols = {
+ 	wgpuViewSetAlphaBlending: (view: Pointer, enabled: boolean) => void;
+ 	setWGPUPointerHandler: (handler: Pointer | null) => void;
+ 	setWGPUKeyHandler: (handler: Pointer | null) => void;
+ 	uiMeasureText: (
+-		text: CString,
+-		fontName: CString,
++		text: Uint8Array,
++		fontName: Uint8Array,
+ 		size: number,
+ 		width: Pointer,
+ 		height: Pointer,
+ 		ascent: Pointer,
+ 	) => void;
+ 	uiRasterizeText: (
+-		text: Pointer,
+-		fontName: Pointer,
++		text: Uint8Array,
++		fontName: Uint8Array,
+ 		size: number,
+ 		scale: number,
+ 		width: Pointer,
+@@ -2349,8 +2364,11 @@ const _ffiImpl = {
+ 		},
+ 		showContextMenu: (params: { menuConfig: string }): void => {
+ 			const { menuConfig } = params;
++			const handler = contextMenuHandler.ptr as unknown as number | null;
++			const showHere = () => core_.symbols.showContextMenu(toCString(menuConfig), contextMenuHandler);
++			if (contextMenuRunner && handler && contextMenuRunner(menuConfig, handler, showHere)) return;
+ 
+-			core_.symbols.showContextMenu(toCString(menuConfig), contextMenuHandler);
++			showHere();
+ 		},
+ 		moveToTrash: (params: { path: string }): boolean => {
+ 			const { path } = params;
+@@ -2477,7 +2495,7 @@ const _ffiImpl = {
+ 		},
+ 		clipboardWriteImage: (params: { pngData: Uint8Array }): void => {
+ 			const { pngData } = params;
+-			core_.symbols.clipboardWriteImage(ptr(pngData), BigInt(pngData.length));
++			core_.symbols.clipboardWriteImage(pngData, BigInt(pngData.length));
+ 		},
+ 		clipboardClear: (): void => {
+ 			core_.symbols.clipboardClear();
+@@ -2649,7 +2667,13 @@ export const WGPUBridge = {
+ // Worker management. Move to a different file
+ process.on("uncaughtException", (err) => {
+ 	console.error("Uncaught exception in worker:", err);
+-	if (native) {
++	if (core) {
++		// The main thread ends the process once its event loop stops, with the
++		// code a quit left it and 0 otherwise, so stopping the loop here and
++		// calling forceExit(1) after closed the app with 0. The core's quit
++		// leaves it 1, then stops the loop and exits the same way.
++		core_.symbols.quitGracefully(1, 5000);
++	} else if (native) {
+ 		native_.symbols.stopEventLoop();
+ 		native_.symbols.waitForShutdownComplete(5000);
+ 		native_.symbols.forceExit(1);
+@@ -2995,6 +3019,11 @@ const windowKeyCallback = new JSCallback(
+ 	},
+ );
+ 
++// A callback's string is read by native code after the callback returns, so
++// each stays referenced until the next call replaces it.
++let returnedMimeType: Buffer | null = null;
++let returnedHTML: Buffer | null = null;
++
+ const getMimeType = new JSCallback(
+ 	(filePath) => {
+ 		const _filePath = ffiCStringToString(filePath);
+@@ -3004,7 +3033,8 @@ const getMimeType = new JSCallback(
+ 		// otherwise it can break. eg: for html with text/javascript;charset=utf-8 browsers
+ 		// will tend to render the code/text instead of interpreting the html.
+ 
+-		return toCString(mimeType.split(";")[0]!);
++		returnedMimeType = toCString(mimeType.split(";")[0]!);
++		return ptr(returnedMimeType);
+ 	},
+ 	{
+ 		args: [FFIType.cstring],
+@@ -3017,7 +3047,8 @@ const getHTMLForWebviewSync = new JSCallback(
+ 	(webviewId) => {
+ 		const webview = BrowserView.ensureWrapped(webviewId);
+ 
+-		return toCString(webview?.html || "");
++		returnedHTML = toCString(webview?.html || "");
++		return ptr(returnedHTML);
+ 	},
+ 	{
+ 		args: [FFIType.u32],
+@@ -3032,18 +3063,87 @@ if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
+ // Skipped when running without FFI (carrot mode).
+ const globalShortcutHandlers = new Map<string, () => void>();
+ 
+-if (native) {
+-	const urlOpenCallback = new JSCallback(
+-		(urlPtr) => {
+-			const url = ffiCStringToString(urlPtr);
+-			const handler = electrobunEventEmitter.events.app.openUrl;
+-			const event = handler({ url });
+-			electrobunEventEmitter.emitEvent(event);
+-		},
+-		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
++// An open-url that comes before anything listens, as the link that started
++// the app can, is held for the first listener instead of being lost. At most
++// MAX_HELD_OPEN_URLS wait; past that the oldest goes.
++const MAX_HELD_OPEN_URLS = 20;
++const heldOpenUrls: string[] = [];
++
++function emitOpenUrl(url: string) {
++	if (electrobunEventEmitter.listenerCount("open-url") === 0) {
++		heldOpenUrls.push(url);
++		if (heldOpenUrls.length > MAX_HELD_OPEN_URLS) heldOpenUrls.shift();
++		return;
++	}
++	const handler = electrobunEventEmitter.events.app.openUrl;
++	electrobunEventEmitter.emitEvent(handler({ url }));
++}
++
++electrobunEventEmitter.on("newListener", (eventName: string | symbol) => {
++	if (eventName !== "open-url" || heldOpenUrls.length === 0) return;
++	// Once the listener being added is in place.
++	queueMicrotask(() => {
++		for (const url of heldOpenUrls.splice(0)) emitOpenUrl(url);
++	});
++});
++
++/**
++ * The native wrapper hands its URL handler a string it frees as soon as the
++ * handler returns, and a threadsafe callback reads its arguments later, on
++ * this thread: the link that started the app (kept in a list that is freed
++ * when setURLOpenHandler returns) arrived as whatever had reused the memory.
++ * The app builds a relay beside the wrapper that copies the string before
++ * returning; this callback reads the copy and frees it.
++ */
++const URL_OPEN_RELAY_LIBRARY = "liburl-open-relay.dylib";
++// Both stay referenced for as long as the native side may call them.
++let urlOpenRelay: ReturnType<typeof loadURLOpenRelay> | null = null;
++let urlOpenCallback: JSCallback | null = null;
++
++function registerURLOpenHandler() {
++	try {
++		urlOpenRelay = loadURLOpenRelay();
++	} catch (error) {
++		console.error(
++			`[electrobun] ${URL_OPEN_RELAY_LIBRARY} did not load, so a link that starts the app may arrive unreadable:`,
++			error instanceof Error ? error.message : String(error),
++		);
++	}
++	const relay = urlOpenRelay;
++	const handlerAddress = relay?.symbols.url_open_relay_handler_address() ?? null;
++	if (!relay || !handlerAddress) {
++		urlOpenCallback = new JSCallback(
++			(urlPtr) => emitOpenUrl(ffiCStringToString(urlPtr)),
++			{ args: [FFIType.cstring], returns: "void", threadsafe: true },
++		);
++		native_.symbols.setURLOpenHandler(urlOpenCallback);
++		return;
++	}
++	const { symbols } = relay;
++	urlOpenCallback = new JSCallback(
++		(copy) => {
++			if (!copy) return;
++			const url = new CString(copy).toString();
++			symbols.url_open_relay_free(copy);
++			emitOpenUrl(url);
++		},
++		{ args: [FFIType.ptr], returns: "void", threadsafe: true },
+ 	);
++	symbols.url_open_relay_set_target(urlOpenCallback);
++	native_.symbols.setURLOpenHandler(handlerAddress);
++}
++
++function loadURLOpenRelay() {
++	return tryDlopenCandidates(URL_OPEN_RELAY_LIBRARY, {
++		url_open_relay_set_target: { args: [FFIType.function], returns: FFIType.void },
++		url_open_relay_handler_address: { args: [], returns: FFIType.ptr },
++		url_open_relay_free: { args: [FFIType.ptr], returns: FFIType.void },
++	});
++}
++
++if (native) {
+ 	if (process.platform === "darwin") {
+-		native_.symbols.setURLOpenHandler(urlOpenCallback);
++		registerURLOpenHandler();
+ 	}
+ 
+ 	const appReopenCallback = new JSCallback(
+@@ -3707,23 +3807,6 @@ const contextMenuHandler = new JSCallback(
+ 	},
+ );
+ 
+-// Note: When passed over FFI JS will GC the buffer/pointer. Make sure to use strdup() or something
+-// on the c side to duplicate the string so objc/c++ gc can own it
+-export function toCString(
+-	jsString: string,
+-	addNullTerminator: boolean = true,
+-): CString {
+-	let appendWith = "";
+-
+-	if (addNullTerminator && !jsString.endsWith("\0")) {
+-		appendWith = "\0";
+-	}
+-	const buff = Buffer.from(jsString + appendWith, "utf8");
+-
+-	// @ts-ignore - This is valid in Bun
+-	return ptr(buff);
+-}
+-
+ type WebviewTagInitParams = {
+ 	url: string | null;
+ 	html: string | null;
+diff --git a/api/sdks/main/proc/ffiCString.ts b/api/sdks/main/proc/ffiCString.ts
+index 9498dc7df..ebcbf9ab6 100644
+--- a/api/sdks/main/proc/ffiCString.ts
++++ b/api/sdks/main/proc/ffiCString.ts
+@@ -1,5 +1,22 @@
+ import { CString, type Pointer } from "bun:ffi";
+ 
++/**
++ * `jsString` as the NUL-terminated UTF-8 bytes a native call takes for a C
++ * string. Pass the buffer itself as the argument, never `ptr()` of it: the
++ * call then holds it until it returns. A pointer is only a number and keeps
++ * nothing alive, so a collection between making it and the call reading it
++ * (the next argument's allocation, a callback into JavaScript) frees the
++ * bytes and the call reads whatever took their place. Native code copies
++ * what it keeps past the call.
++ */
++export function toCString(
++	jsString: string,
++	addNullTerminator: boolean = true,
++): Buffer {
++	const terminator = addNullTerminator && !jsString.endsWith("\0") ? "\0" : "";
++	return Buffer.from(jsString + terminator, "utf8");
++}
++
+ /**
+  * Bun 1.4 decodes `FFIType.cstring` callback arguments to JavaScript strings.
+  * Cottontail and earlier Bun releases expose the same arguments as pointers.
+diff --git a/api/sdks/main/proc/nativeTextBitmap.ts b/api/sdks/main/proc/nativeTextBitmap.ts
+index 3f5ab4a9f..96d308689 100644
+--- a/api/sdks/main/proc/nativeTextBitmap.ts
++++ b/api/sdks/main/proc/nativeTextBitmap.ts
+@@ -2,7 +2,7 @@ import { ptr, toArrayBuffer, type Pointer } from "bun:ffi";
+ 
+ export function rasterizeNativeText(
+ 	symbols: {
+-		rasterizeText: (text: Pointer, font: Pointer, size: number, scale: number, width: Pointer, height: Pointer) => Pointer | null;
++		rasterizeText: (text: Uint8Array, font: Uint8Array, size: number, scale: number, width: Pointer, height: Pointer) => Pointer | null;
+ 		freeTextBitmap: (pixels: Pointer) => void;
+ 	},
+ 	text: string,
+@@ -17,9 +17,11 @@ export function rasterizeNativeText(
+ 	// the earlier width pointer disconnected from the JavaScript view.
+ 	const widthOut = new Int32Array(1);
+ 	const heightOut = new Int32Array(1);
++	// The strings go as buffers, which the call holds until it returns (see
++	// toCString); the output buffers are read afterwards, so they stay alive.
+ 	const pixelsPtr = symbols.rasterizeText(
+-		ptr(textBytes),
+-		ptr(fontBytes),
++		textBytes,
++		fontBytes,
+ 		size,
+ 		scale,
+ 		ptr(widthOut),

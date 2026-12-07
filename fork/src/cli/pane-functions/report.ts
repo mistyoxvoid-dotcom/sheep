@@ -1,0 +1,87 @@
+import type { MarketContext } from "../types";
+import { noReportPointer, type NormalizedPaneFunctionOptions } from "./capabilities";
+import type { ResolvedPaneFunction } from "./resolver";
+import type { PaneFunctionCatalog } from "./catalog";
+import { buildHeadlessFunctionReport } from "./headless";
+import { appendDomReportFooter, buildDomFunctionReport, domReportNote, domReportView } from "./dom";
+import type { ReportFreshness } from "./freshness";
+import type { CliReportTables } from "../report-tables";
+import { knownGapMessage } from "../known-gaps";
+
+export type PaneFunctionReportSource = "headless" | "dom";
+
+interface PaneFunctionReportData {
+  kind: string;
+  /** Added by buildFunctionReport after the selected loader completes. */
+  source?: PaneFunctionReportSource;
+  /** Added by buildFunctionReport for every successful report. */
+  elapsedMs?: number;
+  target: string;
+  capabilityId: string;
+  symbols: string[];
+  options: NormalizedPaneFunctionOptions;
+  rowCount: number;
+  empty: boolean;
+  complete: boolean;
+  unavailableSymbols: string[];
+  /** Report errors: a source that did not answer, a symbol that is not one. */
+  errors?: string[];
+  /** What the report could not do as asked and did instead; `fn` prints them on stderr and in JSON's `warnings`. */
+  warnings?: string[];
+  /** Source, as-of in UTC and live/delayed/stale/not-a-feed status; the last line of the text report. */
+  freshness?: ReportFreshness;
+  /** The wall that covered the whole pane, so the report read nothing. */
+  locked?: "sign-in" | "pro";
+  [key: string]: unknown;
+}
+
+export interface PaneFunctionReport {
+  data: PaneFunctionReportData;
+  text: string;
+  /** What `--csv` and `--ndjson` write: the text view's tables as flat rows, and the closing `#` lines. */
+  tables: CliReportTables;
+}
+
+export function resolvePaneFunctionReportSource(
+  resolved: Pick<ResolvedPaneFunction, "headless" | "capability">,
+): PaneFunctionReportSource | null {
+  if (resolved.headless) return "headless";
+  return resolved.capability.reportReadiness === "live-dom" ? "dom" : null;
+}
+
+export async function buildFunctionReport(
+  resolved: ResolvedPaneFunction,
+  context: MarketContext,
+  rawArg: string,
+  /** The functions the report was resolved among, for a note that offers others (ASKG behind its wall). */
+  catalog?: PaneFunctionCatalog,
+): Promise<PaneFunctionReport> {
+  const startedAt = performance.now();
+  const source = resolvePaneFunctionReportSource(resolved);
+  if (!source) {
+    const pointer = noReportPointer(resolved.pane.id, { ...resolved.capability, reportReadiness: "unsupported" }, resolved.token, rawArg);
+    const error = new Error(pointer!.message);
+    // What the query names that no series is (`fn CAT PMI`): where it is, as `catalog` says it.
+    const gap = pointer!.command?.startsWith("gloom shot") && rawArg.trim() ? knownGapMessage(rawArg) : null;
+    throw gap ? Object.assign(error, { details: gap }) : error;
+  }
+
+  const report = source === "headless"
+    ? await buildHeadlessFunctionReport(resolved, context, rawArg)
+    : await buildDomFunctionReport(resolved, context, rawArg, catalog);
+  const elapsedMs = Math.max(0, Math.round(performance.now() - startedAt));
+  report.data = { ...report.data, source, elapsedMs };
+  // A report about one symbol names it on every exported row; a chart's series name their own.
+  if (!report.tables.identity && report.data.symbols.length === 1) {
+    report.tables = { ...report.tables, identity: { symbolOrSeries: report.data.symbols[0]! } };
+  }
+  if (source === "dom") {
+    const view = domReportView(report.data);
+    report.text = appendDomReportFooter(report.text, view, report.data.freshness);
+    report.tables = {
+      ...report.tables,
+      footer: [...report.tables.footer, `note: ${domReportNote(view)}`],
+    };
+  }
+  return report;
+}

@@ -1,0 +1,28 @@
+import { createPaneRequestChannel } from "../../shared/pane-request";
+
+/**
+ * What the board should open when it appears or is brought back: a thesis by id, or whichever thesis
+ * covers a symbol (falling back to starting one).
+ */
+export interface ThesisPaneRequest {
+  thesisId?: string | null;
+  /** One symbol, or several separated by spaces or commas. */
+  symbol?: string | null;
+  /** Start a thesis right away when none covers the symbol. */
+  start?: boolean;
+}
+
+const thesisRequests = createPaneRequestChannel<ThesisPaneRequest>();
+export const requestThesisPane = thesisRequests.request;
+export const subscribeRequestedThesis = thesisRequests.subscribe;
+
+export const THESIS_PANE_TEMPLATE_ID = "thesis-board-pane";
+
+/** Opens (or refocuses) the single thesis board on the requested thesis. */
+export function openThesisPane(
+  createPaneFromTemplate: (templateId: string, options?: { arg?: string }) => void,
+  request: ThesisPaneRequest = {},
+): void {
+  requestThesisPane(request);
+  createPaneFromTemplate(THESIS_PANE_TEMPLATE_ID);
+}
